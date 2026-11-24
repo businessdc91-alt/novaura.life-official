@@ -203,15 +203,21 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
 
 ### Rust
 
-- **`src-tauri/src/tor.rs`** holds the thin Tauri glue (commands, scheme registration, events).
-- **`src-tauri/src/tor_rules.rs`** holds the pure, tested logic:
-  - mapping between torweb URLs and target URLs;
-  - v3 onion checksum validation;
-  - HTML and CSS URL rewriting;
-  - request and response header filtering;
-  - the CSP string;
-  - cookie-jar rules (domain, path, expiry, Secure);
-  - isolation-key derivation.
+- **`src-tauri/src/tor.rs`** holds the thin Tauri glue (client lifecycle, commands, events), and
+  **`tor_scheme.rs`** the `torweb` request handler.
+- **`src-tauri/src/tor_wire.rs`** is HTTP/1.1 over any stream (pooling, TLS, limits). It knows
+  neither Tauri nor Arti, so it is tested against local servers.
+- The pure, tested logic is split by job into `*_rules.rs` files (planning refinement, 2026-11-24;
+  one file would pass 1,500 lines):
+  - `tor_status_rules.rs`: the status machine;
+  - `tor_url_rules.rs`: mapping between torweb URLs and target URLs, v3 onion checksum
+    validation, first-party site, and refused local hosts;
+  - `tor_tls_rules.rs`: the TLS policy;
+  - `tor_http_rules.rs`: request and response header filtering, the CSP string, redirects,
+    content classification, and body decoding;
+  - `tor_cookie_rules.rs`: cookie-jar rules (domain, path, expiry, Secure, SameSite);
+  - `tor_rewrite_rules.rs`: HTML and CSS URL rewriting;
+  - `tor_session_rules.rs`: tabs, routing, and isolation-key derivation.
 
 ### Client lifecycle
 
@@ -233,7 +239,13 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
 - Registered with `register_asynchronous_uri_scheme_protocol`, so fetches are async on the Tauri
   runtime.
 - **URL form:** `http://torweb.localhost/<tabToken>/<http|https>/<host>[:port]/<path>?<query>`.
-  Relative links resolve correctly without rewriting.
+  - Nested frames inside a Tor page use `<tabToken>.n`, so their documents never move the tab's
+    address bar.
+  - Path-relative links resolve correctly on their own, but root-relative links (`/about`) would
+    resolve to `http://torweb.localhost/about` and leave the tab's space. The rewriter therefore
+    resolves every URL against the document and writes it out absolute.
+  - A request that still arrives outside a tab's space, with a `Referer` from an open tab, is
+    redirected to the same path on the referring page's site.
 - `tor_open_tab` mints a 128-bit random token into a live set; `tor_close_tab` drops it and its
   cookies. An unknown token gets a 404 page.
 - **Requests are rebuilt from scratch.** WebView2's headers are never forwarded. Every Sovereign
@@ -243,6 +255,17 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
   - `Set-Cookie` goes to the tab's jar.
   - The site's own CSP, `X-Frame-Options`, `Alt-Svc`, `Link` preloads and HSTS are dropped. HSTS is
     honored for the tab's lifetime.
+  - Only `Content-Type` and `Content-Language` pass through, as an allowlist.
+  - Every torweb response adds:
+    - `Referrer-Policy: unsafe-url`. The frame's origin is opaque, so any stricter policy sends
+      no path, and the handler could not apply the same-site `Referer` rule. Frame requests only
+      ever reach torweb, so the full URL never leaves the PC.
+    - `X-DNS-Prefetch-Control: off`.
+    - `Cache-Control: no-store`.
+  - torweb responses never carry `Access-Control-Allow-Origin`.
+- **Choices are made in the Browser chrome, never by a torweb link.** A page can link to any path
+  inside its own tab's space, so a torweb route like "allow plain HTTP" could be triggered by the
+  page itself. "Continue over plain HTTP" is a button in the chrome that calls a command.
 - **Redirects** go back to the frame as a 3xx whose `Location` is mapped into torweb space, so the
   frame's URL always matches the real address and relative links keep resolving.
 - **Rewriting:**
@@ -274,7 +297,11 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
 - The frame is cross-origin to the chrome, so the Rust handler tells the Browser what the frame
   loaded. It emits `tor-tab-navigated { tabToken, url, title, kind }` for each document it serves,
   and a download notice for content that isn't a page.
-- Back and forward use the window's joint session history.
+- Back and forward use a per-tab history the Browser keeps from those events (planning
+  correction, 2026-11-24). The window's joint session history is shared by every frame on the
+  Sovereign desktop, so `history.back()` could move a different window's frame.
+  - The chrome navigates the frame with `contentWindow.location.replace(...)`.
+  - Responses are `no-store`, so every traversal reaches the handler and emits its event.
 
 ### TLS
 
@@ -296,8 +323,14 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
 - Self-signed certificates are accepted only for `.onion` hosts.
 - Ordinary websites are HTTPS-only. The "continue over HTTP" choice is a torweb route that records
   the exception for that tab and host only.
-- **Leak-check addition:** a local test server that sends an incomplete certificate chain. The Tor
-  tab must refuse it, with no outside fetch.
+- **Leak-check addition:** an incomplete certificate chain must be refused, with no outside fetch.
+  - A Tor exit can't reach a server on this PC, so this is an in-memory TLS handshake test
+    against the real client config, not a live one.
+  - rustls never fetches missing certificates, so there is nothing to leak.
+- **Already proven:** the app already compiles rustls with `ring` on the GNU toolchain, through
+  the updater's `reqwest`. The gate's remaining risk is Arti's own crates and static SQLite.
+- `schannel` stays in the tree for the updater's certificate check. The gate checks that no `tor-*`
+  crate reaches `native-tls` or `schannel`, not that `schannel` is absent.
 
 ### `torOnionService.js`
 
@@ -333,11 +366,24 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
 - New identity changes the exit IP it shows.
 - The DuckDuckGo onion search form works.
 - The Tor Project onion renders with its CSS and images.
-- **Leak check:** serve a local test page whose resources point at outside hosts. Over CDP, confirm
-  the Tor frame made zero requests to anything but `torweb.localhost`, and that no request left the
-  machine except Arti's own Tor connections.
+- **Leak check:** load a test page whose resources point at outside hosts into a Tor tab.
+  - A debug-build-only command injects the page, because a Tor exit can't reach a local server.
+  - Over CDP, confirm the Tor frame made zero requests to anything but `torweb.localhost`.
+  - Windows' DNS cache gains none of the page's host names.
+  - The app opens no TCP connection to those hosts' addresses. Its only connections are Arti's.
 
 ## What's left to the builder
+
+Plan A (`docs/superpowers/plans/2026-11-24-sovereign-tor-plan-a.md`) settles the first five items
+below:
+
+- `hyper` over the Arti stream, pooled per isolation key;
+- `lol_html` with a hand-written CSS scanner;
+- `Sec-Fetch-Dest`, with an `Accept` fallback;
+- the Firefox 140 ESR User-Agent;
+- fixed timeouts and size bounds.
+
+The list as written at design time:
 
 - **HTTP/1.1 client over the Arti stream:** `hyper` with a custom connector, or a focused client.
   It must handle chunked bodies, gzip/deflate/br, and keep-alive per circuit.
@@ -366,6 +412,13 @@ Arti ships monthly (2.8.0 on 2026-11-03), and its onion-service client is "ready
     `frame-src`.
   - Only `torweb` is added to `frame-src`.
   - Strip `@font-face local()` and fix the frame's color scheme.
+- **Planning refinements (Claude, 2026-11-24), all recorded above:**
+  - The pure logic is split into several `tor_*_rules.rs` files.
+  - Nested frames get `.n`, and every URL is rewritten absolute, with `Referer` recovery.
+  - Per-tab back and forward, instead of the joint session history.
+  - Interstitial choices happen in the chrome.
+  - `Referrer-Policy: unsafe-url` and `X-DNS-Prefetch-Control: off` on torweb responses.
+  - The leak checks are reshaped for a Tor exit that can't reach this PC.
 
 ## Found while reading (not in scope, verify separately)
 
