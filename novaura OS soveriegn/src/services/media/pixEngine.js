@@ -979,3 +979,265 @@ export async function generateVideoFromImage({
   };
 }
 
+// ── SELECTION-MASKED GENERATIVE FILL / INPAINTING ENGINE ─────────────────────
+
+/**
+ * Build a ComfyUI Mask-Aware Inpainting workflow (`VAEEncodeForInpaint` + optional batch variations).
+ * `maskFilename` must be a white-on-black PNG where white (#FFFFFF) marks pixels to inpaint
+ * and black (#000000) marks pixels to preserve untouched.
+ */
+export function buildComfyInpaintWorkflow({
+  prompt,
+  negativePrompt = 'blurry, seam, boundary artifact, low quality, distorted, watermark',
+  imageFilename,
+  maskFilename,
+  growMaskBy = 6,
+  denoise = 0.88,
+  steps = 26,
+  cfg = 7.0,
+  samplerName = 'dpmpp_2m',
+  scheduler = 'karras',
+  seed = Math.floor(Math.random() * 2147483647),
+  batchSize = 1,
+  checkpointName,
+  filenamePrefix = 'Novaura_GenFill',
+}) {
+  const count = Math.max(1, Math.min(3, Number(batchSize) || 1));
+  const clampedDenoise = Math.max(0.25, Math.min(1.0, Number(denoise) || 0.88));
+  const grow = Math.max(0, Math.min(32, Math.round(Number(growMaskBy) || 6)));
+
+  const workflow = {
+    '4': {
+      class_type: 'CheckpointLoaderSimple',
+      inputs: { ckpt_name: checkpointName },
+    },
+    '6': {
+      class_type: 'CLIPTextEncode',
+      inputs: { clip: ['4', 1], text: prompt || 'seamless natural continuation matching surrounding lighting and texture' },
+    },
+    '7': {
+      class_type: 'CLIPTextEncode',
+      inputs: { clip: ['4', 1], text: negativePrompt },
+    },
+    '10': {
+      class_type: 'LoadImage',
+      inputs: { image: imageFilename },
+    },
+    '11': {
+      class_type: 'LoadImage',
+      inputs: { image: maskFilename },
+    },
+    '12': {
+      class_type: 'ImageToMask',
+      inputs: { image: ['11', 0], channel: 'red' },
+    },
+    '13': {
+      class_type: 'VAEEncodeForInpaint',
+      inputs: {
+        pixels: ['10', 0],
+        vae: ['4', 2],
+        mask: ['12', 0],
+        grow_mask_by: grow,
+      },
+    },
+    '3': {
+      class_type: 'KSampler',
+      inputs: {
+        cfg,
+        denoise: clampedDenoise,
+        latent_image: count > 1 ? ['14', 0] : ['13', 0],
+        model: ['4', 0],
+        negative: ['7', 0],
+        positive: ['6', 0],
+        sampler_name: samplerName,
+        scheduler,
+        seed,
+        steps,
+      },
+    },
+    '8': {
+      class_type: 'VAEDecode',
+      inputs: { samples: ['3', 0], vae: ['4', 2] },
+    },
+    '9': {
+      class_type: 'SaveImage',
+      inputs: { filename_prefix: filenamePrefix, images: ['8', 0] },
+    },
+  };
+
+  if (count > 1) {
+    workflow['14'] = {
+      class_type: 'RepeatLatentBatch',
+      inputs: { samples: ['13', 0], amount: count },
+    };
+  }
+  return workflow;
+}
+
+/**
+ * Run selection-masked Generative Fill / Inpainting across Local ComfyUI, Gemini/Vertex Multimodal,
+ * or OpenAI `/v1/images/edits` (multipart image + RGBA transparent-hole mask).
+ * Returns an array of variation objects `{ id, url, provider, model, seed }`.
+ */
+export async function generateInpaintCandidates({
+  provider = 'comfy',
+  baseImageUrl,
+  maskImageUrl, // white = inpaint, black = keep (for ComfyUI & Gemini/Vertex)
+  openaiMaskUrl = '', // transparent alpha = inpaint, opaque = keep (for OpenAI /images/edits)
+  prompt = '',
+  negativePrompt = 'seam, edge halo, mismatch lighting, blurry, watermark',
+  width = 1024,
+  height = 1024,
+  count = 1,
+  denoise = 0.88,
+  growMaskBy = 6,
+  seed = Math.floor(Math.random() * 2147483647),
+  comfyEndpoint = COMFY_URL,
+  checkpointName = '',
+  apiKey = '',
+  model = '',
+  endpointUrl = 'https://api.openai.com/v1/images/edits',
+  vertexProject = '',
+  vertexRegion = 'us-central1',
+  onProgress,
+}) {
+  if (!baseImageUrl || !maskImageUrl) {
+    throw new Error('Base image and selection mask are both required for Generative Fill.');
+  }
+  const n = Math.max(1, Math.min(3, Number(count) || 1));
+  const cleanPrompt = String(prompt || '').trim() ||
+    'Seamlessly remove the masked subject and reconstruct the natural background matching surrounding lighting, texture, and perspective.';
+
+  // 1. Local ComfyUI VAEEncodeForInpaint (Offline GPU)
+  if (provider === 'comfy') {
+    if (!checkpointName) {
+      throw new Error('Select a local ComfyUI checkpoint (SDXL / Flux / Inpaint) first, or choose Content-Aware / BYOK.');
+    }
+    onProgress?.('Uploading canvas crop & selection mask to local ComfyUI…');
+    const stamp = Date.now();
+    const baseName = await uploadImageToComfy(baseImageUrl, `novaura_inpaint_base_${stamp}.png`, comfyEndpoint);
+    const maskName = await uploadImageToComfy(maskImageUrl, `novaura_inpaint_mask_${stamp}.png`, comfyEndpoint);
+    const wf = buildComfyInpaintWorkflow({
+      prompt: cleanPrompt,
+      negativePrompt,
+      imageFilename: baseName,
+      maskFilename: maskName,
+      growMaskBy,
+      denoise,
+      seed,
+      batchSize: n,
+      checkpointName,
+    });
+    onProgress?.(`Running local ComfyUI Inpaint (${n} variation${n > 1 ? 's' : ''})…`);
+    const outputs = await runComfyGraph(wf, comfyEndpoint);
+    return outputs.map((o, idx) => ({
+      id: `inpaint_${stamp}_${idx}`,
+      url: o.url,
+      provider: 'comfy',
+      model: checkpointName,
+      seed: seed + idx,
+    }));
+  }
+
+  assertCloudAllowed();
+
+  // 2. Gemini / Vertex Multimodal Dual-Image Mask Inpainting
+  if (provider === 'gemini' || provider === 'vertex') {
+    const isVertex = provider === 'vertex';
+    const key = await resolveProviderKey(provider, apiKey);
+    if (!key) throw new Error(`${isVertex ? 'Vertex AI' : 'Gemini'} API key required for Generative Fill.`);
+    if (isVertex && !String(vertexProject || '').trim()) {
+      throw new Error('Vertex AI requires a GCP Project ID.');
+    }
+    const cleanModel = String(model || 'gemini-2.5-flash-image').trim();
+    const baseUrl = isVertex
+      ? `https://${encodeURIComponent(vertexRegion)}-aiplatform.googleapis.com/v1/projects/${encodeURIComponent(vertexProject)}/locations/${encodeURIComponent(vertexRegion)}/publishers/google/models/${encodeURIComponent(cleanModel)}`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}`;
+    const authHeaders = isVertex
+      ? { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }
+      : { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+
+    const basePayload = await resolveImagePayload(baseImageUrl);
+    const maskPayload = await resolveImagePayload(maskImageUrl);
+    const results = [];
+
+    for (let i = 0; i < n; i++) {
+      onProgress?.(`Inpainting variation ${i + 1} of ${n} via ${cleanModel}…`);
+      const instruction = [
+        'You are performing precision Photoshop-grade Generative Fill inpainting.',
+        'Image 1 is the source image. Image 2 is the binary edit mask (WHITE pixels = edit region, BLACK pixels = keep 100% unchanged).',
+        `Edit instruction for the WHITE masked region ONLY: ${cleanPrompt}`,
+        `Preserve exact resolution, framing, color palette, lighting, and every pixel outside the white mask. Avoid: ${negativePrompt}.`,
+        n > 1 ? `(Variation #${i + 1}: offer a distinct natural detail nuance within the masked region.)` : '',
+      ].filter(Boolean).join('\n');
+
+      const res = await sendJsonRequest({
+        url: `${baseUrl}:generateContent`,
+        headers: authHeaders,
+        body: {
+          contents: [{
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: basePayload.mimeType, data: basePayload.base64 } },
+              { inlineData: { mimeType: maskPayload.mimeType, data: maskPayload.base64 } },
+              { text: instruction },
+            ],
+          }],
+          generationConfig: {
+            responseModalities: ['TEXT', 'IMAGE'],
+            temperature: 0.65 + i * 0.1,
+          },
+        },
+      });
+      if (!res.ok) throw new Error(`${isVertex ? 'Vertex' : 'Gemini'} Inpaint error (${res.status}): ${res.text.slice(0, 320)}`);
+      const data = JSON.parse(res.text);
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const imgPart = parts.find(p => p?.inlineData?.data);
+      if (!imgPart) throw new Error('Model returned text instead of an inpainted image.');
+      results.push({
+        id: `inpaint_${Date.now()}_${i}`,
+        url: `data:${imgPart.inlineData.mimeType || 'image/png'};base64,${imgPart.inlineData.data}`,
+        provider,
+        model: cleanModel,
+        seed: seed + i,
+      });
+    }
+    return results;
+  }
+
+  // 3. OpenAI Multipart /v1/images/edits (with RGBA transparent-hole mask)
+  const key = await resolveProviderKey(provider, apiKey);
+  if (!key) throw new Error('OpenAI API key required for Generative Fill.');
+  const basePayload = await resolveImagePayload(baseImageUrl);
+  const maskPayload = await resolveImagePayload(openaiMaskUrl || maskImageUrl);
+  const cleanModel = String(model || 'gpt-image-1').trim();
+  const editUrl = endpointUrl.replace(/\/images\/generations\/?$/, '/images/edits');
+
+  onProgress?.(`Running OpenAI ${cleanModel} masked inpaint (${n} variation${n > 1 ? 's' : ''})…`);
+  const form = new FormData();
+  form.append('model', cleanModel.includes('dall-e-3') ? 'gpt-image-1' : cleanModel);
+  form.append('prompt', cleanPrompt);
+  form.append('size', toOpenAiSize(width, height, cleanModel));
+  form.append('n', String(n));
+  form.append('image', basePayload.blob, 'base.png');
+  form.append('mask', maskPayload.blob, 'mask.png');
+
+  const res = await fetch(editUrl, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}` },
+    body: form,
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`OpenAI Inpaint error (${res.status}): ${text.slice(0, 320)}`);
+  const data = JSON.parse(text);
+  const out = [];
+  for (const [idx, item] of (data?.data || []).entries()) {
+    const url = item.b64_json ? `data:image/png;base64,${item.b64_json}` : item.url;
+    if (url) {
+      out.push({ id: `inpaint_${Date.now()}_${idx}`, url, provider: 'openai', model: cleanModel, seed: seed + idx });
+    }
+  }
+  if (!out.length) throw new Error('OpenAI returned no inpaint image.');
+  return out;
+}
+

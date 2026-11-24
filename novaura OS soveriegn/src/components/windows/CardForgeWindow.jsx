@@ -14,12 +14,14 @@ import {
   TCG_BORDERS,
   TCG_RARITIES,
   renderTcgCardToCanvas,
+  renderTcgSpotUvFoilMask,
   renderTcgNineUpSheet,
   downloadCanvasPng,
 } from '../../services/print/printEngine.js';
 import {
   sendImageToCreativeStudio,
   sendImageToMediaFoundry,
+  sendImageTo3DMockup,
   sendImageToCommerceStudio,
 } from '../../services/media/creativeBridge.js';
 
@@ -289,6 +291,20 @@ export default function CardForgeWindow({ props: windowProps } = {}) {
     }
   };
 
+  const handleExportSpotUvMask = async () => {
+    setExporting(true);
+    try {
+      const offscreen = document.createElement('canvas');
+      const foilMode = cardDraft.holoFoil ? 'full_holo_art' : 'frame_and_emblems';
+      renderTcgSpotUvFoilMask(offscreen, cardDraft, { bleed: true, cropMarks: true, foilMode });
+      const slug = String(cardDraft.name || 'card').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      downloadCanvasPng(offscreen, `${slug}_300dpi_spot_uv_foil_mask.png`);
+      flashNotice('Exported Commercial 300 DPI Spot-UV / Holo Foil Mask (+3mm Bleed)!');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleEditInCreativeStudio = async () => {
     const offscreen = document.createElement('canvas');
     await renderTcgCardToCanvas(offscreen, cardDraft, { bleed: false, cropMarks: false });
@@ -309,6 +325,17 @@ export default function CardForgeWindow({ props: windowProps } = {}) {
       prompt: `Holographic trading card "${cardDraft.name}" rotating subtly with prismatic rainbow foil shimmer and glowing arcane energy`,
     });
     flashNotice('Sent finished card to Image-to-Video Studio!');
+  };
+
+  const handleOpen3DSlabMockup = async () => {
+    const offscreen = document.createElement('canvas');
+    await renderTcgCardToCanvas(offscreen, cardDraft, { bleed: false, cropMarks: false });
+    sendImageTo3DMockup({
+      imageUrl: offscreen.toDataURL('image/png'),
+      productId: 'tcg_slab',
+      title: cardDraft.name,
+    });
+    flashNotice('Opened card in Three.js 3D Graded Slab Mockup Studio!');
   };
 
   const handleSellInCommerce = async () => {
@@ -733,6 +760,21 @@ export default function CardForgeWindow({ props: windowProps } = {}) {
                     className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Layers className="w-3.5 h-3.5" /> 9-Up US Letter Print Sheet
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={handleExportSpotUvMask}
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-white text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> Spot-UV Foil Mask (300 DPI)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpen3DSlabMockup}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5" /> 3D Slab Mockup
                   </button>
                   <button
                     type="button"

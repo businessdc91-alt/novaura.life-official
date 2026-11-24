@@ -6,7 +6,7 @@
 
 import { db } from '../../database/sovereignDatabase.js';
 import { isDynamicVramFailure } from './checkpoints.js';
-import { COMFY_URL, workflowModelFiles, jobNeedBytes, runsInFp32, deviceRoom, placeOnComfyCard, freeRoom, isOutOfMemory } from './mediaRoom.js';
+import { COMFY_URL, workflowModelFiles, jobNeedBytes, runsInFp32, deviceRoom, placeOnComfyCard, freeRoom, isOutOfMemory, cleanEngineError } from './mediaRoom.js';
 import { loadedChatModels, unloadChatModel } from './chatModelMemory.js';
 import { getBuiltinConfig } from './builtinAi.js';
 
@@ -436,7 +436,7 @@ async function runJob(workflow, { onProgress, timeoutMs = 30 * 60000 } = {}) {
       if (!run) continue;
       if (run.status?.status_str === 'error') {
         const err = (run.status.messages || []).find(m => m[0] === 'execution_error')?.[1];
-        throw new Error(`Generation failed${err ? `: ${err.exception_message}` : '.'}`);
+        throw new Error(`Generation failed${err ? `: ${cleanEngineError(err.exception_message)}` : '.'}`);
       }
       if (run.status?.completed || Object.keys(run.outputs || {}).length) {
         const out = [];

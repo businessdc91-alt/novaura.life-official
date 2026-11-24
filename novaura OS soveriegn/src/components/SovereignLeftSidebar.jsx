@@ -4,7 +4,7 @@ import {
   CreditCard, FileText, Layers, BookOpen, PhoneCall, Mail,
   Users, Bot, ShieldCheck, Settings, FolderOpen, Sparkles,
   MonitorCog, Cpu, Zap, Palette, Hammer, HardDrive, Flame,
-  GitBranch, KeyRound, GitPullRequest, Store, Wrench
+  GitBranch, KeyRound, GitPullRequest, Store, Wrench, Rocket
 } from 'lucide-react';
 import { APP_REGISTRY, getAppById } from '../config/appRegistry.js';
 import { SIDEBAR_Z_LEFT, SIDEBAR_Z_DEMOTED } from './desktop/windowLayering.js';
@@ -30,6 +30,7 @@ const CATEGORIES = [
     label: 'Creator Studio',
     color: 'text-amber-400',
     apps: [
+      { id: 'venture_studio', label: 'Venture Studio', icon: Rocket, desc: 'Zero-to-One Brand, Print, Music & Store Mega-Chain' },
       { id: 'commerce_studio', label: 'Commerce Studio', icon: Store, desc: 'AI Dropshipping & Storefronts' },
       { id: 'media_foundry', label: 'Media Foundry', icon: Flame, desc: 'ComfyUI Forge & Visual Lab' },
       { id: 'literature', label: 'Word Studio', icon: BookOpen, desc: 'Literature IDE & Ghostwriter' },

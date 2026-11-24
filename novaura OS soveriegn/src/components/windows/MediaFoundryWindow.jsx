@@ -25,6 +25,7 @@ import { chooseImageCheckpoint } from '../../services/engines/checkpoints.js';
 import PixStudioTab from './media/PixStudioTab.jsx';
 import VideoFromImageTab from './media/VideoFromImageTab.jsx';
 import ComicMangaTab from './media/ComicMangaTab.jsx';
+import Mockup3DStudioTab from './media/Mockup3DStudioTab.jsx';
 import { sendImageToCreativeStudio, sendImageToCardForge } from '../../services/media/creativeBridge.js';
 
 export default function MediaFoundryWindow({ props }) {
@@ -46,6 +47,11 @@ export default function MediaFoundryWindow({ props }) {
   const [videoHandoff, setVideoHandoff] = useState(() => ({
     imageUrl: props?.sourceImageUrl || '',
     prompt: props?.prompt || '',
+  }));
+  const [mockupHandoff, setMockupHandoff] = useState(() => ({
+    imageUrl: props?.sourceImageUrl || '',
+    modelId: props?.productId || 'tcg_slab',
+    title: props?.title || '',
   }));
   const [comicHandoff, setComicHandoff] = useState(null);
 
@@ -82,6 +88,11 @@ export default function MediaFoundryWindow({ props }) {
       const p = e.detail.props || {};
       if (p.sourceImageUrl) {
         setVideoHandoff({ imageUrl: p.sourceImageUrl, prompt: p.prompt || '' });
+        setMockupHandoff({
+          imageUrl: p.sourceImageUrl,
+          modelId: p.productId || 'tcg_slab',
+          title: p.title || '',
+        });
       }
       if (p.tab) setActiveTab(p.tab);
     };
@@ -264,6 +275,7 @@ export default function MediaFoundryWindow({ props }) {
               { id: 'studio', label: 'Pix Studio', icon: Sparkles },
               { id: 'comic', label: 'Comic & Manga', icon: BookOpen },
               { id: 'video', label: 'Image → Video', icon: Film },
+              { id: 'mockup3d', label: '3D Mockups', icon: Box },
               { id: 'comfy', label: 'ComfyUI', icon: Terminal },
               { id: 'models', label: 'Models', icon: Download },
               { id: 'audio', label: 'Audio & TTS', icon: Music },
@@ -596,6 +608,17 @@ export default function MediaFoundryWindow({ props }) {
             onVaultUpdated={loadVault}
             onNotice={setNotice}
             onError={setErrorNotice}
+          />
+        )}
+
+        {/* TAB 3C: INTERACTIVE 3D PRODUCT MOCKUP STUDIO (THREE.JS WEBGL PBR) */}
+        {activeTab === 'mockup3d' && (
+          <Mockup3DStudioTab
+            initialImageUrl={mockupHandoff.imageUrl}
+            initialModelId={mockupHandoff.modelId}
+            initialTitle={mockupHandoff.title}
+            vaultArtworks={vaultArtworks.map(a => ({ id: a.id, title: a.title, imageUrl: a.metadata?.imageUrl }))}
+            onNotice={setNotice}
           />
         )}
 

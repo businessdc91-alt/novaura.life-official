@@ -624,6 +624,24 @@ export const APP_CAPABILITY_PROFILES = {
     canAccessVaultSecrets: false,
     canAccessRawDisk: false,
   },
+
+  venture_studio: {
+    id: 'venture_studio',
+    name: 'Autonomous Venture & Brand Launch Studio',
+    allowedPublish: ['venture:*', 'commerce:*', 'media:*', 'music:*', 'document:*', 'rag:*', 'ai:prompt_request'],
+    allowedSubscribe: ['venture:*', 'commerce:*', 'media:*', 'music:*', 'theme:changed', 'window:*'],
+    allowedAppCalls: {
+      media_foundry: ['request_illustration', 'get_recent_assets'],
+      hypervisor: ['get_active_model_info'],
+    },
+    dataScope: [
+      'venture_pipelines', 'venture_artifacts', 'documents', 'memories', 'card_decks',
+      'music_tracks', 'media_blobs', 'media_library', 'commerce_stores', 'commerce_products',
+      'commerce_domains', 'commerce_campaigns',
+    ],
+    canAccessVaultSecrets: false,
+    canAccessRawDisk: false,
+  },
 };
 
 

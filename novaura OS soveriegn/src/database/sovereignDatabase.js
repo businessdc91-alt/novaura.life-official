@@ -33,6 +33,8 @@ export const BACKUP_TABLES = [
   'commerce_stores', 'commerce_products', 'commerce_orders', 'commerce_ledger', 'commerce_campaigns', 'commerce_domains',
   // v26: Sovereign Self-Repair & Auto-Healing Studio
   'repair_sessions', 'repair_hotfixes', 'repair_proposals',
+  // v27: Autonomous Venture & Brand Launch Pipelines (bulky binaries live in venture_artifacts)
+  'venture_pipelines',
 ];
 
 class SovereignDatabase extends Dexie {
@@ -230,7 +232,16 @@ class SovereignDatabase extends Dexie {
       repair_proposals: 'id, clientId, direction, status, severity, createdAt',
     });
 
+    // v27 — Autonomous Venture Pipeline ("Zero-to-One Intent-to-Revenue Mega-Chain"):
+    // tracks multi-stage brand/product/print/audio/commerce launches and binary deliverable manifests.
+    this.version(27).stores({
+      venture_pipelines: 'id, slug, archetype, status, storeId, deckId, trackId, createdAt, updatedAt',
+      venture_artifacts: 'id, ventureId, stage, kind, mimeType, createdAt',
+    });
+
     this.identities = this.table('identities');
+    this.venture_pipelines = this.table('venture_pipelines');
+    this.venture_artifacts = this.table('venture_artifacts');
     this.repair_sessions = this.table('repair_sessions');
     this.repair_hotfixes = this.table('repair_hotfixes');
     this.repair_proposals = this.table('repair_proposals');

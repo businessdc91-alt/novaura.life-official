@@ -898,3 +898,77 @@ export function copyLayerToDocument(from, layerId, to, meta) {
   push(to, { bytes: PROP_BYTES * clones.length + bytesOf(buffers), apply, revert }, meta, `Copy layer from ${from.doc.name}`);
   return { ok: true, layer: root };
 }
+
+/**
+ * Insert a non-destructive Generative Fill pixel layer positioned at (x, y) with an
+ * attached feathered Layer Mask matching the active selection — all as ONE atomic undo step.
+ */
+export function applyGenerativeFillLayer(
+  s,
+  { rgba, width, height, x = 0, y = 0, maskData = null, name = 'Generative Fill' },
+  meta = {}
+) {
+  if (!rgba || !width || !height) return refuse('No generated fill pixels provided.');
+  const { doc } = s;
+  const w = Math.min(MAX_SIDE, Math.max(1, Math.round(width)));
+  const h = Math.min(MAX_SIDE, Math.max(1, Math.round(height)));
+  const surface = surfaceFromPixels({ width: w, height: h, data: rgba.slice(0, w * h * 4) });
+
+  let maskSurface = null;
+  let maskDef = null;
+  if (maskData && maskData.length >= w * h) {
+    maskSurface = createSurface(w, h);
+    const mRgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const v = maskData[i];
+      const p = i * 4;
+      mRgba[p] = v;
+      mRgba[p + 1] = v;
+      mRgba[p + 2] = v;
+      mRgba[p + 3] = 255;
+    }
+    maskSurface.write(0, 0, { width: w, height: h, data: mRgba });
+    maskDef = {
+      x: Math.round(x),
+      y: Math.round(y),
+      width: w,
+      height: h,
+      bufferId: globalThis.crypto.randomUUID(),
+      defaultValue: 0,
+      enabled: true,
+    };
+  }
+
+  const active = getLayer(doc, doc.activeLayerId);
+  const parentId = active?.kind === 'group' ? active.id : (active?.parentId ?? null);
+  const layer = createLayer(doc, 'pixel', {
+    name,
+    parentId,
+    surface,
+    x: Math.round(x),
+    y: Math.round(y),
+    ...(maskDef ? { mask: maskDef } : {}),
+  });
+  const at = layerIndex(doc, doc.activeLayerId) + 1 || doc.layers.length;
+  const buffers = takeBuffers(doc, layer);
+  if (maskDef && maskSurface) {
+    buffers.set(maskDef.bufferId, maskSurface);
+  }
+
+  const before = { id: doc.activeLayerId, target: doc.activeTarget };
+  const apply = () => {
+    putBuffers(doc, buffers);
+    insertLayer(doc, layer, at);
+    restoreActive(doc, layer.id, 'layer');
+  };
+  const revert = () => {
+    const idx = layerIndex(doc, layer.id);
+    if (idx >= 0) removeLayerAt(doc, idx);
+    takeBuffers(doc, layer);
+    if (maskDef) doc.buffers.delete(maskDef.bufferId);
+    restoreActive(doc, before.id, before.target);
+  };
+  apply();
+  push(s, { bytes: PROP_BYTES + bytesOf(buffers), apply, revert }, meta, meta.label || name);
+  return { ok: true, layer };
+}

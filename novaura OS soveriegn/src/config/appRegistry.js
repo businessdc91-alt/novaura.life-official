@@ -61,7 +61,8 @@ const GildedCageWindow = lazy(() => import('../components/windows/GildedCageWind
 const AuraMindLabWindow = lazy(() => import('../components/windows/AuraMindLabWindow.jsx'));
 const SovereignCommerceWindow = lazy(() => import('../components/windows/SovereignCommerceWindow.jsx'));
 const SovereignRepairWindow = lazy(() => import('../components/windows/SovereignRepairWindow.jsx'));
-import { HardDrive, Cpu, Flame, GitBranch, KeyRound, GitPullRequest, Radio, Search, TrendingUp, Music, ShoppingBag, Gamepad2, Palette as PaletteIcon, Crown, Crosshair, Gift, Trophy, Brain, Store, Wrench } from 'lucide-react';
+const AutonomousVentureWindow = lazy(() => import('../components/windows/AutonomousVentureWindow.jsx'));
+import { HardDrive, Cpu, Flame, GitBranch, KeyRound, GitPullRequest, Radio, Search, TrendingUp, Music, ShoppingBag, Gamepad2, Palette as PaletteIcon, Crown, Crosshair, Gift, Trophy, Brain, Store, Wrench, Rocket } from 'lucide-react';
 
 
 
@@ -606,6 +607,17 @@ export const APP_REGISTRY = [
     component: AuraMindLabWindow,
     defaultSize: { width: 980, height: 680 },
   },
+  {
+    id: 'venture_studio',
+    label: 'Venture Studio',
+    category: 'creator',
+    icon: Rocket,
+    color: '#06b6d4',
+    title: 'Autonomous Venture Studio — Zero-to-One Brand, Print, Music & Commerce Mega-Chain',
+    component: AutonomousVentureWindow,
+    defaultSize: { width: 1320, height: 760 },
+    popout: true,
+  },
 ];
 
 export const APP_MAP = new Map(APP_REGISTRY.map(app => [app.id, app]));
@@ -741,6 +753,9 @@ export function getAppById(id) {
   }
   if (id === 'mind_lab' || id === 'mindlab' || id === 'aura_mind_lab' || id === 'aura_lab') {
     return APP_MAP.get('mind_lab');
+  }
+  if (id === 'venture' || id === 'venture_studio' || id === 'autonomous_venture' || id === 'brand_launcher' || id === 'mega_chain') {
+    return APP_MAP.get('venture_studio');
   }
   return APP_MAP.get(id);
 }

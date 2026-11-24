@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Smoke-test harness for Pillar 2: Creative Studio Generative Fill (?mode=creative)
+     and Interactive Three.js 3D Product Mockup Studio (?mode=mockup3d). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pillar 2 Live Smoke Harness — Generative Fill &amp; 3D Mockup Studio</title>
+    <style>html, body, #root { height: 100%; margin: 0; background: #020617; }</style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import '/src/index.css';
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import CreativeStudioWindow from '/src/components/windows/CreativeStudioWindow.jsx';
+      import Mockup3DStudioTab from '/src/components/windows/media/Mockup3DStudioTab.jsx';
+
+      const params = new URLSearchParams(location.search);
+      const mode = params.get('mode') || 'creative';
+      const root = createRoot(document.getElementById('root'));
+
+      if (mode === 'mockup3d') {
+        root.render(
+          React.createElement(
+            'div',
+            { className: 'h-full w-full p-4 bg-slate-950 overflow-auto' },
+            React.createElement(Mockup3DStudioTab, {
+              initialModelId: 'tcg_slab',
+              initialTitle: 'NEON GENESIS AETHER',
+            })
+          )
+        );
+      } else {
+        root.render(React.createElement(CreativeStudioWindow));
+      }
+    </script>
+  </body>
+</html>

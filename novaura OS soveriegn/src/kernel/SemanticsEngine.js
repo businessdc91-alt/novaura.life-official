@@ -188,6 +188,9 @@ class SemanticsEngine {
     if (text.includes('auto repair') || text.includes('repair studio') || text.includes('report error') || text.includes('report bug') || text.includes('fix glitch') || text.includes('self heal')) {
       return this.executeAction('window:open', { type: 'sovereign_repair' });
     }
+    if (text.includes('venture studio') || text.includes('autonomous venture') || text.includes('launch brand') || text.includes('launch a brand') || text.includes('idea to store') || text.includes('mega chain')) {
+      return this.executeAction('window:open', { type: 'venture_studio' });
+    }
     if (text.includes('open mind lab') || text.includes('mind lab') || text.includes('open augmentations') || text.includes('neural augmentations')) {
       return this.executeAction('window:open', { type: 'mind_lab' });
     }

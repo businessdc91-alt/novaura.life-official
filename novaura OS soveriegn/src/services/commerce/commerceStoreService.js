@@ -288,7 +288,7 @@ export async function exportDeployableServerZip({ platformHost = DEFAULT_PLATFOR
   }
   const files = buildDeployableCommerceServerBundle({ stores, productsByStoreId, platformHost });
   const { buildZip } = await import('../zipService.js');
-  const bytes = buildZip(files.map(f => ({ name: f.path, data: new TextEncoder().encode(f.content) })));
+  const bytes = buildZip(files.map(f => ({ name: f.path, bytes: new TextEncoder().encode(f.content) })));
   return { bytes, files };
 }
 

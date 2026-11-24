@@ -500,7 +500,7 @@ export async function renderTcgCardToCanvas(canvas, card, { bleed = false, cropM
   canvas.height = totalH;
   const ctx = canvas.getContext('2d');
 
-  const border = TCG_BORDERS.find(b => b.id === card.borderId) || TCG_BORDERS[0];
+  const border = TCG_BORDERS.find(b => b.id === (card.borderId || card.borderStyle)) || TCG_BORDERS[0];
   const rarity = TCG_RARITIES.find(r => r.id === card.rarity) || TCG_RARITIES[3];
 
   // 1. Full-bleed outer background
@@ -917,6 +917,540 @@ export async function renderTcgNineUpSheet(canvas, cardList) {
   ctx.font = '18px ui-monospace, Consolas, monospace';
   ctx.textAlign = 'center';
   ctx.fillText('NovAura Sovereign Print Sheet • 9-Up Standard 2.5" × 3.5" TCG (300 DPI, Print at 100% Scale)', width / 2, height - 24);
+  return canvas;
+}
+
+export const SPOT_UV_MODES = [
+  { id: 'frame_and_emblems', label: 'Sculpted Frame + Emblems Foil (Commercial Standard)' },
+  { id: 'full_holo_art', label: 'Full Holo-Prism Artwork + Frame (Rare / Mythic)' },
+  { id: 'selective_spot_uv', label: 'Selective Spot-UV Gloss (Title, Rarity & Shields)' },
+];
+
+/**
+ * Snap RGBA pixels to pure black (matte) or pure white (foil), fully opaque, in
+ * place. A foil / Spot-UV plate is 1-bit, but canvas anti-aliasing leaves gray
+ * and translucent edge pixels that a foil printer would read as partial foil.
+ * Translucent pixels sit over the mask's black base, so their coverage counts.
+ */
+export function binarizeSpotUvPixels(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = (data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114) * (data[i + 3] / 255);
+    const v = lum >= 128 ? 255 : 0;
+    data[i] = v;
+    data[i + 1] = v;
+    data[i + 2] = v;
+    data[i + 3] = 255;
+  }
+  return data;
+}
+
+function binarizeMaskCanvas(ctx, width, height) {
+  const img = ctx.getImageData(0, 0, width, height);
+  binarizeSpotUvPixels(img.data);
+  ctx.putImageData(img, 0, 0);
+}
+
+/**
+ * Render an industry-standard 300 DPI Commercial Spot-UV / Holo Foil Mask
+ * aligned pixel-for-pixel with `renderTcgCardToCanvas`.
+ * Pure `#000000` = matte ink (no foil), Pure `#ffffff` = raised metallic foil / Spot-UV gloss.
+ * Compatible with Cartamundi, MakePlayingCards (MPC), Shuffled Ink, and DIY toner-foil laminators.
+ */
+export function renderTcgSpotUvFoilMask(
+  canvas,
+  card = {},
+  { bleed = false, cropMarks = true, foilMode = 'frame_and_emblems' } = {}
+) {
+  const border = TCG_BORDERS.find(b => b.id === (card.borderId || card.borderStyle)) || TCG_BORDERS[0];
+  const rarity = TCG_RARITIES.find(r => r.id === card.rarity) || TCG_RARITIES[3];
+  const trimW = PRINT_SPECS.TCG_STANDARD.width;
+  const trimH = PRINT_SPECS.TCG_STANDARD.height;
+  const pad = bleed ? PRINT_SPECS.TCG_BLEED.bleedPx : 0;
+  const totalW = trimW + pad * 2;
+  const totalH = trimH + pad * 2;
+
+  canvas.width = totalW;
+  canvas.height = totalH;
+  const ctx = canvas.getContext('2d');
+
+  // 1. Solid pure matte black base (zero foil)
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, totalW, totalH);
+
+  ctx.save();
+  ctx.translate(pad, pad);
+
+  const isSelective = foilMode === 'selective_spot_uv';
+  const isFullHolo = foilMode === 'full_holo_art';
+
+  // 2. Sculpted outer metallic rails & inner bevel
+  if (!isSelective) {
+    drawRoundedRect(ctx, 14, 14, trimW - 28, trimH - 28, 28);
+    ctx.lineWidth = 12;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+
+    drawRoundedRect(ctx, 28, 28, trimW - 56, trimH - 56, 20);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+
+  // 3. Artwork window frame & optional Holo-Starfield foil pattern
+  const artX = 44;
+  const artY = 92;
+  const artW = trimW - 88;
+  const artH = 600;
+
+  if (isFullHolo) {
+    ctx.save();
+    drawRoundedRect(ctx, artX + 4, artY + 4, artW - 8, artH - 8, 14);
+    ctx.clip();
+    // Crisp high-frequency micro-prism foil dots & diagonal sheen bands (pure white on pure black)
+    ctx.fillStyle = '#ffffff';
+    for (let y = artY + 14; y < artY + artH - 12; y += 22) {
+      const offset = ((y - artY) / 22) % 2 === 0 ? 0 : 11;
+      for (let x = artX + 14 + offset; x < artX + artW - 12; x += 22) {
+        ctx.fillRect(x - 2, y - 2, 4, 4);
+      }
+    }
+    // Starburst foil accents in upper quadrant
+    const stars = [
+      [artX + 96, artY + 84, 16],
+      [artX + artW - 110, artY + 112, 18],
+      [artX + 140, artY + 480, 12],
+      [artX + artW - 92, artY + 440, 14],
+    ];
+    for (const [sx, sy, sr] of stars) {
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - sr);
+      ctx.lineTo(sx + sr * 0.28, sy - sr * 0.28);
+      ctx.lineTo(sx + sr, sy);
+      ctx.lineTo(sx + sr * 0.28, sy + sr * 0.28);
+      ctx.lineTo(sx, sy + sr);
+      ctx.lineTo(sx - sr * 0.28, sy + sr * 0.28);
+      ctx.lineTo(sx - sr, sy);
+      ctx.lineTo(sx - sr * 0.28, sy - sr * 0.28);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  if (!isSelective) {
+    drawRoundedRect(ctx, artX, artY, artW, artH, 16);
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+
+  // 4. Top Title Banner frame + embossed card title text
+  const bannerX = 114;
+  const bannerY = 30;
+  const bannerW = trimW - 228;
+  const bannerH = 62;
+  drawRoundedRect(ctx, bannerX, bannerY, bannerW, bannerH, 14);
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+
+  const cardName = String(card.name || 'Untitled Card').trim();
+  let nameSize = 31;
+  ctx.font = `bold ${nameSize}px Georgia, "Times New Roman", serif`;
+  while (ctx.measureText(cardName).width > bannerW - 28 && nameSize > 18) {
+    nameSize -= 1;
+    ctx.font = `bold ${nameSize}px Georgia, "Times New Roman", serif`;
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(cardName, trimW / 2, bannerY + bannerH / 2 + 1);
+
+  // 5. Top-Left Mana / Energy Cost Medallion Rim + Foil Numeral
+  const costCx = 72;
+  const costCy = 66;
+  ctx.save();
+  if (border.motif === 'cyber') {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const ang = (Math.PI / 3) * i - Math.PI / 6;
+      const hx = costCx + Math.cos(ang) * 42;
+      const hy = costCy + Math.sin(ang) * 42;
+      if (i === 0) ctx.moveTo(hx, hy); else ctx.lineTo(hx, hy);
+    }
+    ctx.closePath();
+  } else {
+    ctx.beginPath();
+    ctx.arc(costCx, costCy, 40, 0, Math.PI * 2);
+  }
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 40px Georgia, serif';
+  ctx.fillText(String(card.cost ?? 0), costCx, costCy + 2);
+  ctx.restore();
+
+  // 6. Top-Right Element Seal + Inner Star Gem
+  const sealCx = trimW - 72;
+  const sealCy = 66;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(sealCx, sealCy, 34, 0, Math.PI * 2);
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(sealCx, sealCy - 20);
+  ctx.lineTo(sealCx + 15, sealCy);
+  ctx.lineTo(sealCx, sealCy + 20);
+  ctx.lineTo(sealCx - 15, sealCy);
+  ctx.closePath();
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.restore();
+
+  // 7. Subtype Divider Ring + Ability Box Metallic Border (interior stays pure black for readability)
+  const subBarY = artY + artH - 18;
+  if (!isSelective) {
+    drawRoundedRect(ctx, 118, subBarY, trimW - 236, 36, 18);
+    ctx.fillStyle = '#000000';
+    ctx.fill();
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+
+    const boxX = 52;
+    const boxY = subBarY + 30;
+    const boxW = trimW - 104;
+    const boxH = 224;
+    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 16);
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+  }
+
+  // 8. Bottom Rarity Ribbon Frame + Foil Rarity Stamp
+  const ribW = 310;
+  const ribH = 44;
+  const ribX = (trimW - ribW) / 2;
+  const ribY = trimH - 96;
+  drawRoundedRect(ctx, ribX, ribY, ribW, ribH, 10);
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 21px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(rarity.label, trimW / 2, ribY + ribH / 2 + 1);
+
+  // 9. Bottom-Left ATK & Bottom-Right DEF Foil Shields
+  if (card.type !== 'spell' && card.type !== 'trap') {
+    const drawMaskShield = (cx, cy, value) => {
+      ctx.save();
+      if (border.motif === 'cyber') {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - 48);
+        ctx.lineTo(cx + 48, cy);
+        ctx.lineTo(cx, cy + 48);
+        ctx.lineTo(cx - 48, cy);
+        ctx.closePath();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(cx - 44, cy - 40);
+        ctx.lineTo(cx + 44, cy - 40);
+        ctx.lineTo(cx + 44, cy + 6);
+        ctx.quadraticCurveTo(cx + 42, cy + 34, cx, cy + 50);
+        ctx.quadraticCurveTo(cx - 42, cy + 34, cx - 44, cy + 6);
+        ctx.closePath();
+      }
+      ctx.fillStyle = '#000000';
+      ctx.fill();
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 38px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(value ?? 0), cx, cy + 12);
+      ctx.restore();
+    };
+    drawMaskShield(86, trimH - 86, card.attack ?? 0);
+    drawMaskShield(trimW - 86, trimH - 86, card.defense ?? 0);
+  }
+
+  ctx.restore();
+
+  // Registration crop marks in white on black bleed border
+  if (bleed && cropMarks) {
+    ctx.save();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    const len = 24;
+    const g = 6;
+    const corners = [
+      [pad, pad, -1, -1],
+      [pad + trimW, pad, 1, -1],
+      [pad, pad + trimH, -1, 1],
+      [pad + trimW, pad + trimH, 1, 1],
+    ];
+    for (const [cx, cy, dx, dy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(cx + dx * g, cy);
+      ctx.lineTo(cx + dx * (g + len), cy);
+      ctx.moveTo(cx, cy + dy * g);
+      ctx.lineTo(cx, cy + dy * (g + len));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  binarizeMaskCanvas(ctx, totalW, totalH);
+  return canvas;
+}
+
+/**
+ * Render an exact 9-Up US Letter (2550x3300 @ 300 DPI) Commercial Spot-UV Foil Registration Sheet
+ * aligned 1:1 with `renderTcgNineUpSheet`.
+ */
+export function renderTcgSpotUvNineUpSheet(canvas, cardList, opts = {}) {
+  const { width, height, cols, rows } = PRINT_SPECS.TCG_SHEET_9UP;
+  const itemW = PRINT_SPECS.TCG_STANDARD.width;
+  const itemH = PRINT_SPECS.TCG_STANDARD.height;
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, width, height);
+
+  const layout = computeGangSheetLayout({
+    sheetWidth: width,
+    sheetHeight: height,
+    itemWidth: itemW,
+    itemHeight: itemH,
+    cols,
+    rows,
+    gap: 24,
+  });
+
+  const list = Array.isArray(cardList) && cardList.length ? cardList : [];
+  if (!list.length) return canvas;
+
+  const offscreen = document.createElement('canvas');
+  for (let i = 0; i < 9; i++) {
+    const card = list[i % list.length];
+    const slot = layout.slots[i];
+    renderTcgSpotUvFoilMask(offscreen, card, { bleed: false, cropMarks: false, foilMode: opts.foilMode || 'frame_and_emblems' });
+    ctx.drawImage(offscreen, slot.x, slot.y, itemW, itemH);
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '18px ui-monospace, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(
+    'NovAura Commercial Foil Mask • 9-Up Registration Sheet (WHITE = FOIL / SPOT-UV • BLACK = MATTE • 300 DPI)',
+    width / 2,
+    height - 24
+  );
+  binarizeMaskCanvas(ctx, width, height);
+  return canvas;
+}
+
+/**
+ * Render a 1200x900 Collector Booster Pack & Fanned 3-Card Hero Showcase Composite
+ * for storefront hero banners, marketplace listings, and video promo frames.
+ */
+export async function renderPackagingMockupCanvas(
+  canvas,
+  {
+    brandName = 'Sovereign Edition',
+    tagline = 'First Edition Collector Drop',
+    accentColor = '#06b6d4',
+    cardDataUrls = [],
+    editionLabel = 'FIRST EDITION • 300 DPI FOIL',
+  } = {}
+) {
+  const width = 1200;
+  const height = 900;
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+
+  // Studio cyclorama backdrop
+  const bg = ctx.createRadialGradient(width * 0.5, height * 0.42, 40, width * 0.5, height * 0.5, 760);
+  bg.addColorStop(0, `${accentColor}44`);
+  bg.addColorStop(0.55, '#0b1120');
+  bg.addColorStop(1, '#020617');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  // Studio floor reflection line
+  const floorGrad = ctx.createLinearGradient(0, 680, 0, 900);
+  floorGrad.addColorStop(0, `${accentColor}22`);
+  floorGrad.addColorStop(1, 'rgba(2,6,23,0.95)');
+  ctx.fillStyle = floorGrad;
+  ctx.fillRect(0, 680, width, 220);
+
+  // Subtle floor horizon rule
+  ctx.strokeStyle = `${accentColor}55`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(80, 680);
+  ctx.lineTo(width - 80, 680);
+  ctx.stroke();
+
+  // Load up to 3 rendered card images
+  const imgs = [];
+  for (const url of (Array.isArray(cardDataUrls) ? cardDataUrls : []).slice(0, 3)) {
+    if (!url) continue;
+    const im = await loadCanvasImage(url).catch(() => null);
+    if (im) imgs.push(im);
+  }
+
+  // Left-side 2.5D Metallic Sealed Booster Pack
+  const packX = 110;
+  const packY = 135;
+  const packW = 350;
+  const packH = 560;
+
+  ctx.save();
+  // Drop shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  drawRoundedRect(ctx, packX + 18, packY + 24, packW, packH, 16);
+  ctx.fill();
+
+  // Foil crimped top & bottom seals
+  const crimpGrad = ctx.createLinearGradient(packX, packY, packX + packW, packY);
+  crimpGrad.addColorStop(0, '#475569');
+  crimpGrad.addColorStop(0.25, '#f8fafc');
+  crimpGrad.addColorStop(0.5, '#64748b');
+  crimpGrad.addColorStop(0.75, '#e2e8f0');
+  crimpGrad.addColorStop(1, '#334155');
+  ctx.fillStyle = crimpGrad;
+  ctx.fillRect(packX, packY, packW, 38);
+  ctx.fillRect(packX, packY + packH - 38, packW, 38);
+  ctx.strokeStyle = 'rgba(15,23,42,0.55)';
+  ctx.lineWidth = 2;
+  for (let x = packX + 8; x < packX + packW; x += 10) {
+    ctx.beginPath();
+    ctx.moveTo(x, packY);
+    ctx.lineTo(x, packY + 38);
+    ctx.moveTo(x, packY + packH - 38);
+    ctx.lineTo(x, packY + packH);
+    ctx.stroke();
+  }
+
+  // Booster pack main metallic body
+  const bodyGrad = ctx.createLinearGradient(packX, packY + 38, packX + packW, packY + packH - 38);
+  bodyGrad.addColorStop(0, '#0f172a');
+  bodyGrad.addColorStop(0.45, '#1e293b');
+  bodyGrad.addColorStop(1, '#020617');
+  ctx.fillStyle = bodyGrad;
+  ctx.fillRect(packX, packY + 38, packW, packH - 76);
+
+  // Embedded hero artwork preview on pack face
+  if (imgs[0]) {
+    ctx.save();
+    ctx.globalAlpha = 0.72;
+    drawCoverImage(ctx, imgs[0], packX + 14, packY + 52, packW - 28, packH - 104);
+    ctx.restore();
+  }
+
+  // Pack dark overlay gradient + foil specularity
+  const packShade = ctx.createLinearGradient(packX, packY + 38, packX, packY + packH - 38);
+  packShade.addColorStop(0, 'rgba(2,6,23,0.78)');
+  packShade.addColorStop(0.45, 'rgba(2,6,23,0.22)');
+  packShade.addColorStop(1, 'rgba(2,6,23,0.92)');
+  ctx.fillStyle = packShade;
+  ctx.fillRect(packX, packY + 38, packW, packH - 76);
+
+  // Specular foil sheen across booster pack
+  drawHoloFoilOverlay(ctx, packX, packY + 38, packW, packH - 76);
+
+  // Pack Typography
+  ctx.fillStyle = accentColor;
+  ctx.font = 'bold 14px ui-monospace, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(editionLabel.toUpperCase(), packX + packW / 2, packY + 86);
+
+  ctx.fillStyle = '#ffffff';
+  let packFont = 34;
+  ctx.font = `900 ${packFont}px "Segoe UI", system-ui, sans-serif`;
+  while (ctx.measureText(brandName.toUpperCase()).width > packW - 44 && packFont > 18) {
+    packFont -= 2;
+    ctx.font = `900 ${packFont}px "Segoe UI", system-ui, sans-serif`;
+  }
+  ctx.fillText(brandName.toUpperCase(), packX + packW / 2, packY + 132);
+
+  // Bottom collector pill
+  drawRoundedRect(ctx, packX + 44, packY + packH - 118, packW - 88, 44, 22);
+  ctx.fillStyle = accentColor;
+  ctx.fill();
+  ctx.fillStyle = '#020617';
+  ctx.font = 'bold 16px "Segoe UI", sans-serif';
+  ctx.fillText('10 FOIL CARDS + SPOT-UV', packX + packW / 2, packY + packH - 91);
+
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(packX, packY + 38, packW, packH - 76);
+  ctx.restore();
+
+  // Right-side Fanned 3-Card Showcase
+  const fanConfigs = [
+    { idx: 1, cx: 700, cy: 465, rot: -0.18, scale: 0.42 },
+    { idx: 2, cx: 950, cy: 470, rot: 0.17, scale: 0.42 },
+    { idx: 0, cx: 825, cy: 430, rot: 0.0, scale: 0.48 },
+  ];
+
+  for (const cfg of fanConfigs) {
+    const img = imgs[cfg.idx] || imgs[0];
+    const cw = 750 * cfg.scale;
+    const ch = 1050 * cfg.scale;
+    ctx.save();
+    ctx.translate(cfg.cx, cfg.cy);
+    ctx.rotate(cfg.rot);
+    ctx.shadowColor = 'rgba(0,0,0,0.7)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 18;
+    drawRoundedRect(ctx, -cw / 2, -ch / 2, cw, ch, 16);
+    ctx.fillStyle = '#0f172a';
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    if (img) {
+      ctx.save();
+      drawRoundedRect(ctx, -cw / 2, -ch / 2, cw, ch, 16);
+      ctx.clip();
+      ctx.drawImage(img, -cw / 2, -ch / 2, cw, ch);
+      ctx.restore();
+    }
+    drawRoundedRect(ctx, -cw / 2, -ch / 2, cw, ch, 16);
+    ctx.strokeStyle = accentColor;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Footer caption bar
+  ctx.fillStyle = '#f8fafc';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 28px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(`${brandName}  —  ${tagline}`, width / 2, 804);
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '15px ui-monospace, Consolas, monospace';
+  ctx.fillText('MANUFACTURED BY NOVAURA SOVEREIGN PRINT HOUSE • 300 DPI CMYK + SPOT-UV READY', width / 2, 842);
+
   return canvas;
 }
 

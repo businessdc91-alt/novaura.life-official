@@ -181,7 +181,7 @@ function AdjustmentSettings({ store, session, layer }) {
   );
 }
 
-export default function PhotoPanel({ store, onOpenResize }) {
+export default function PhotoPanel({ store, onOpenResize, onRequestGenerativeFill }) {
   useStudio(store, s => s.version);
   const tool = useStudio(store, s => s.tool);
   const session = store.active();
@@ -214,6 +214,14 @@ export default function PhotoPanel({ store, onOpenResize }) {
             <button type="button" onClick={() => runSel(featherSelection(session, 4, { tab: 'photo' }))} className="py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10.5px]">Feather 4 px</button>
             <button type="button" onClick={() => runSel(selectionToMask(session, { tab: 'photo' }))} className="py-1 rounded bg-purple-700 hover:bg-purple-600 text-white text-[10.5px] font-semibold">To mask</button>
           </div>
+          <button
+            type="button"
+            data-action="open-generative-fill"
+            onClick={() => onRequestGenerativeFill?.()}
+            className="w-full py-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-fuchsia-500 hover:brightness-110 text-slate-950 text-[11px] font-bold"
+          >
+            ✨ Generative Fill Selection…
+          </button>
         </Section>
       )}
 

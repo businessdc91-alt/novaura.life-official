@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Store, Sparkles, Package, Globe, CreditCard, Megaphone, TrendingUp, RefreshCw
+  Store, Sparkles, Package, Globe, CreditCard, Megaphone, TrendingUp, RefreshCw, Rocket
 } from 'lucide-react';
 import { useKernel } from '../../kernel/useKernel.js';
 import {
@@ -223,6 +223,14 @@ export default function SovereignCommerceWindow() {
               ))}
             </select>
           )}
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('novaura-open-window', { detail: { appId: 'venture_studio', toggle: false } }))}
+            className="flex items-center gap-1 px-2.5 py-1 bg-cyan-500/20 hover:bg-cyan-500/30 text-xs text-cyan-200 font-semibold rounded-lg border border-cyan-500/40 cursor-pointer"
+          >
+            <Rocket className="w-3.5 h-3.5" />
+            <span>Autonomous Venture</span>
+          </button>
           <button
             type="button"
             onClick={() => reloadAll(resolvedStoreId)}

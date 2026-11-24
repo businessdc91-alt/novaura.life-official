@@ -108,6 +108,28 @@ export const DEFAULT_CHAINS = [
       { from: 'node_4', to: 'node_5' },
     ],
   },
+  {
+    id: 'chain_autonomous_venture',
+    name: 'Autonomous Venture & Brand Launch Mega-Chain',
+    description: 'Zero-to-one pipeline: turns a single natural-language brand intent into a Lore Bible, PixAI artwork, 300 DPI Cards & Spot-UV Foil Masks, Mastered Soundtrack, Commerce Storefront, and Ad Kit.',
+    triggerType: 'VENTURE_INTENT',
+    enabled: true,
+    lastRun: null,
+    status: 'idle',
+    nodes: [
+      { id: 'node_1', type: 'TRIGGER', title: 'Operator Brand Intent', category: 'trigger', config: { channel: 'venture:intent' }, x: 40, y: 120 },
+      { id: 'node_2', type: 'VENTURE_LAUNCH', title: 'Execute 6-Stage Autonomous Venture', category: 'ai', config: { archetypeId: 'tcg_franchise' }, x: 300, y: 120 },
+      { id: 'node_3', type: 'RAG_COMMIT', title: 'Index Brand Lore in RAG', category: 'storage', config: { category: 'lore' }, x: 580, y: 120 },
+      { id: 'node_4', type: 'MAIL_DISPATCH', title: 'Send Launch Kit Executive Briefing', category: 'action', config: { subject: 'Autonomous Venture Launch Kit Ready' }, x: 840, y: 80 },
+      { id: 'node_5', type: 'NOTIFICATION', title: 'Desktop Launch Complete HUD', category: 'action', config: { message: 'Autonomous Venture Pipeline completed across Print, Music & Commerce!' }, x: 840, y: 210 },
+    ],
+    edges: [
+      { from: 'node_1', to: 'node_2' },
+      { from: 'node_2', to: 'node_3' },
+      { from: 'node_3', to: 'node_4' },
+      { from: 'node_3', to: 'node_5' },
+    ],
+  },
 ];
 
 class ChainLogicWeaverService {
@@ -116,7 +138,8 @@ class ChainLogicWeaverService {
     this._activeExecution = null;
     this._listeners = new Set();
     this._autoRunAt = new Map();
-    this._initDatabase();
+    /** Settles once the chains are loaded from the database. */
+    this.ready = this._initDatabase();
     this._bindSystemTriggers();
   }
 
@@ -172,16 +195,14 @@ class ChainLogicWeaverService {
 
   async _initDatabase() {
     try {
-      const stored = await db.workflow_chains.toArray();
-      if (stored && stored.length > 0) {
-        this._chains = stored;
-      } else {
-        // Seed default chains into Dexie
-        for (const c of DEFAULT_CHAINS) {
-          await db.workflow_chains.put({ ...c, updatedAt: new Date().toISOString() });
-        }
-        this._chains = [...DEFAULT_CHAINS];
-      }
+      // Add any default chain this install doesn't have yet (new ones arrive with
+      // updates); chains already stored keep the user's edits. Chains can't be
+      // deleted today: if that is added, remember dismissed defaults so they stay gone.
+      const stored = (await db.workflow_chains.toArray()) || [];
+      const have = new Set(stored.map(c => c.id));
+      const added = DEFAULT_CHAINS.filter(c => !have.has(c.id)).map(c => ({ ...c, updatedAt: new Date().toISOString() }));
+      for (const c of added) await db.workflow_chains.put(c);
+      this._chains = [...stored, ...added];
       this._notify();
     } catch (e) {
       this._chains = [...DEFAULT_CHAINS];
@@ -462,6 +483,26 @@ class ChainLogicWeaverService {
         };
       }
 
+      case 'VENTURE_LAUNCH': {
+        const { runAutonomousVenturePipeline } = await import('./venture/ventureOrchestrator.js');
+        const ventureRes = await runAutonomousVenturePipeline({
+          prompt: context.prompt || context.content || 'Launch a cyberpunk collector trading card brand',
+          archetypeId: node.config?.archetypeId || context.archetypeId || 'tcg_franchise',
+          imageProvider: context.imageProvider || 'procedural',
+          audioEngine: context.audioEngine || 'dsp_synth',
+          recordWebm: false,
+        });
+        const bp = ventureRes.blueprint;
+        return {
+          conditionMet: true,
+          outputSummary: `Launched "${bp.brandName}" (${bp.items.length} 300 DPI cards + soundtrack + storefront ${ventureRes.commerceAssets?.urls?.subpathUrl || ''})`,
+          newContext: {
+            ventureId: ventureRes.id,
+            aiInsight: `Autonomous Venture "${bp.brandName}" launched across Literature Forge, Print House (${bp.items.length} cards + Spot-UV masks), Music Studio (${ventureRes.soundtrackAssets?.durationSec}s mastered theme), and Commerce Studio (${ventureRes.commerceAssets?.urls?.subpathUrl}).`,
+          },
+        };
+      }
+
       default:
         return {
           conditionMet: true,
@@ -475,24 +516,68 @@ class ChainLogicWeaverService {
    * Intent Bar Dispatcher
    * Matches natural language intent to pre-built or dynamic chains
    */
-  async dispatchIntent(prompt) {
-    const p = prompt.toLowerCase();
-    if (p.includes('ingest') || p.includes('document') || p.includes('lore') || p.includes('rag')) {
-      return this.executeChain('chain_doc_ingest', { content: prompt });
-    }
-    if (p.includes('clean') || p.includes('disk') || p.includes('storage') || p.includes('purge') || p.includes('cache')) {
-      return this.executeChain('chain_storage_sentinel');
-    }
-    if (p.includes('peer') || p.includes('mesh') || p.includes('handshake') || p.includes('trust')) {
-      return this.executeChain('chain_peer_handshake', { promptContext: prompt });
-    }
-    if (p.includes('brief') || p.includes('morning') || p.includes('epoch') || p.includes('summary')) {
-      return this.executeChain('chain_daily_briefing');
-    }
-
-    // Default: run daily epoch briefing with prompt context
-    return this.executeChain('chain_daily_briefing', { promptContext: prompt });
+  /**
+   * Run the chain a prompt asks for. strict (chat) matches clear commands only
+   * (see matchIntent); fallback runs the daily briefing when nothing matches
+   * (explicit dispatch: terminal `chain intent`, the Weaver window), and chat
+   * turns it off so ordinary conversation runs nothing.
+   * Resolves with executeChain's result plus { matched, chainId, chainName },
+   * or { matched: false } when nothing ran.
+   */
+  async dispatchIntent(prompt, { strict = false, fallback = true } = {}) {
+    const text = String(prompt || '');
+    const chainId = matchIntent(text, { strict });
+    const target = chainId || (fallback ? 'chain_daily_briefing' : null);
+    if (!target) return { matched: false };
+    const context = chainId ? INTENT_CONTEXT[chainId](text) : { promptContext: text };
+    const result = await this.executeChain(target, context);
+    const chain = this._chains.find(c => c.id === target);
+    return { ...result, matched: Boolean(chainId), chainId: target, chainName: chain?.name || target };
   }
+}
+
+const VENTURE_CHAIN = 'chain_autonomous_venture';
+
+// What each chain is handed when a prompt starts it.
+const INTENT_CONTEXT = {
+  [VENTURE_CHAIN]: (p) => ({ prompt: p, content: p }),
+  chain_doc_ingest: (p) => ({ content: p }),
+  chain_storage_sentinel: () => ({}),
+  chain_peer_handshake: (p) => ({ promptContext: p }),
+  chain_daily_briefing: () => ({}),
+};
+
+// Chat: a command starts with its verb (after an optional "Aura," / "please"),
+// names what it acts on, and is not a question.
+const LEAD_IN = /^(?:(?:hey|ok|okay)\s+)?(?:(?:aura|nova)\s*[,:]?\s+)?(?:please\s+)?/i;
+const QUESTION = /\?\s*$|^(?:is|are|was|were|am|do|does|did|can|could|would|will|should|shall|may|might|what|when|where|who|whom|whose|why|how|which)\b/i;
+const STRICT_RULES = [
+  [VENTURE_CHAIN, /^(?:launch|start|create|build|spin up|kick off)\b/, /\b(?:brand|venture|franchise|store|merch)\b/],
+  ['chain_doc_ingest', /^(?:ingest|index|import)\b/, /\b(?:documents?|docs?|lore|notes?|files?)\b/],
+  ['chain_storage_sentinel', /^(?:clean|purge|free up|clear)\b/, /\b(?:disk|storage|cache|space)\b/],
+  ['chain_peer_handshake', /^(?:handshake|pair|trust|connect)\b/, /\b(?:peers?|nodes?|mesh)\b/],
+  ['chain_daily_briefing', /^(?:brief me|give me|show me|run|start)\b/, /\b(?:briefing|brief|epoch summary)\b/],
+];
+
+// Explicit dispatch: the earlier keyword rules, except that a bare "launch" no
+// longer means a venture ("launch the lore document ingest" is an ingest).
+const LOOSE_RULES = [
+  [VENTURE_CHAIN, (p) => /\b(?:venture|franchise)\b/.test(p) || (/\bbrand\b/.test(p) && /\b(?:launch|store|card|merch)\b/.test(p))],
+  ['chain_doc_ingest', (p) => /ingest|document|lore|rag/.test(p)],
+  ['chain_storage_sentinel', (p) => /clean|disk|storage|purge|cache/.test(p)],
+  ['chain_peer_handshake', (p) => /peer|mesh|handshake|trust/.test(p)],
+  ['chain_daily_briefing', (p) => /brief|morning|epoch|summary/.test(p)],
+];
+
+/** The chain id a prompt asks for, or null. strict: clear commands only (chat). */
+export function matchIntent(prompt, { strict = false } = {}) {
+  const p = String(prompt || '').trim().toLowerCase();
+  if (!p) return null;
+  if (!strict) return LOOSE_RULES.find(([, test]) => test(p))?.[0] || null;
+  if (QUESTION.test(p)) return null;
+  const command = p.replace(LEAD_IN, '');
+  if (QUESTION.test(command)) return null;
+  return STRICT_RULES.find(([, verb, object]) => verb.test(command) && object.test(command))?.[0] || null;
 }
 
 export const chainLogicWeaver = new ChainLogicWeaverService();

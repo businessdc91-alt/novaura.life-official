@@ -178,6 +178,17 @@ export async function freeRoom({ need, room, candidates, vram = true, readRoom, 
 /** True for a ComfyUI error caused by running out of memory. */
 export const isOutOfMemory = (message) => /out of memory|OutOfMemoryError|Allocation on device|not enough memory|DefaultCPUAllocator|E_OUTOFMEMORY/i.test(String(message || ''));
 
+/**
+ * An engine error without PyTorch's impossible per-process sizes. On Windows,
+ * NVIDIA's NVML can't report a process's graphics memory and answers with its
+ * "not available" value (2^64-1 bytes), which PyTorch's out-of-memory message
+ * prints as "Process 2280 has 17179869184.00 GiB memory in use." Real sizes stay.
+ */
+export const cleanEngineError = (message) => String(message || '')
+  .replace(/Process \d+ has \d{6,}(?:\.\d+)? GiB memory in use\.\s*/g, '')
+  .replace(/\s{2,}/g, ' ')
+  .trim();
+
 const comfyStats = () => fetch(`${COMFY_URL}/system_stats`, { signal: AbortSignal.timeout(2500) }).then(r => r.json()).catch(() => null);
 
 /** Releases closer together than this are skipped, so a run of failing chats can't keep emptying ComfyUI. */

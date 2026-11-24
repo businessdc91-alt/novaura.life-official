@@ -4,11 +4,12 @@
 // Music Studio loads the music model the same way when it opens (warmModel).
 
 import {
-  getEngineConfig, installStatus, ensureComfyRunning, applyStopOnExit, runWorkflow, setEngineStatus, getEngineStatus,
+  getEngineConfig, installStatus, ensureComfyRunning, applyStopOnExit, runWorkflow, setEngineStatus,
   needsClassicLoading, restartWithClassicLoading, hasRoomFor, modelLabel,
 } from './comfyEngine.js';
 import { buildWarmupWorkflow } from './checkpoints.js';
 import { pickImageModel } from './imageGen.js';
+import { isOutOfMemory, cleanEngineError } from './mediaRoom.js';
 
 export { modelLabel };
 
@@ -43,7 +44,14 @@ export async function warmModel(checkpoint, workflow, { evict = false } = {}) {
       await warm();
     }
   } catch (err) {
-    const message = `The engine is running, but ${name} did not load: ${err.message}`;
+    // A warm-up never unloads chat models, so running out of memory here means
+    // the card filled up after the room check (another program loaded a model):
+    // leave this one for first use, which makes room.
+    if (!evict && isOutOfMemory(err.message)) {
+      if (latest()) setEngineStatus({ phase: 'ready', message: `The engine is running. ${name} loads on first use: the graphics card is full right now.` });
+      return false;
+    }
+    const message = `The engine is running, but ${name} did not load: ${cleanEngineError(err.message)}`;
     if (latest()) setEngineStatus({ phase: 'error', message });
     throw new Error(message);
   }
@@ -96,13 +104,27 @@ export async function autostartEngine({ notify } = {}) {
     notify?.({ title: 'The local AI engine did not start', message: `${err.message} Open AI Engines for details.` });
     return;
   }
+  // Success shows in the system bar's engine status; only failures notify, so a
+  // notification doesn't pile up behind the bell at every launch.
   try {
-    const model = await loadDefaultModel();
-    notify?.({
-      title: 'Local AI engine ready',
-      message: model ? `${modelLabel(model)} is loaded, so image tools start right away.` : getEngineStatus().message,
-    });
+    await loadDefaultModel();
   } catch (err) {
     notify?.({ title: 'Local AI engine running', message: err.message });
   }
+}
+
+/**
+ * Desktop open: start the chat model first (startChat, the built-in AI), then
+ * the image engine and its warm-up. The chat model fills the graphics card as
+ * far as it fits, so loading both at once let the image warm-up's room check
+ * go stale and run out of memory; in turn, the warm-up now sees the room that
+ * is really left and leaves the model for first use when there is none.
+ */
+export async function autostartLocalAi({ notify, startChat } = {}) {
+  try {
+    await startChat?.({ notify });
+  } catch (err) {
+    console.warn('[Engines] Built-in AI auto-start failed:', err?.message || err);
+  }
+  await autostartEngine({ notify });
 }

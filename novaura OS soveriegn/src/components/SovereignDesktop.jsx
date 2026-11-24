@@ -270,21 +270,19 @@ export default function SovereignDesktop({ authRecord, onRevoke }) {
     return () => window.removeEventListener('novaura:mesh_toast', handleMeshToast);
   }, []);
 
-  // Start the local AI engine and load its default model once the desktop has
-  // drawn (AI Engines > Startup). Runs once per launch; a no-op until installed.
+  // Once the desktop has drawn, start the built-in AI (llama.cpp + Gemma 4) and
+  // then the image engine with its default model (AI Engines > Startup), one
+  // after the other so they don't race for the graphics card. Runs once per
+  // launch; each is a no-op until set up.
   useEffect(() => {
     const t = setTimeout(() => {
+      const notify = (detail) => window.dispatchEvent(new CustomEvent('novaura:mesh_toast', { detail: { type: 'info', ...detail } }));
       import('../services/engines/engineAutostart.js')
-        .then(({ autostartEngine }) => autostartEngine({
-          notify: (detail) => window.dispatchEvent(new CustomEvent('novaura:mesh_toast', { detail: { type: 'info', ...detail } })),
+        .then(({ autostartLocalAi }) => autostartLocalAi({
+          notify,
+          startChat: (opts) => import('../services/engines/builtinAi.js').then(({ autostartBuiltinAi }) => autostartBuiltinAi(opts)),
         }))
-        .catch((err) => console.warn('[Desktop] AI engine auto-start failed:', err));
-      // The built-in AI (llama.cpp + Gemma 4), when it is set up and set to start with the desktop.
-      import('../services/engines/builtinAi.js')
-        .then(({ autostartBuiltinAi }) => autostartBuiltinAi({
-          notify: (detail) => window.dispatchEvent(new CustomEvent('novaura:mesh_toast', { detail: { type: 'info', ...detail } })),
-        }))
-        .catch((err) => console.warn('[Desktop] Built-in AI auto-start failed:', err));
+        .catch((err) => console.warn('[Desktop] Local AI auto-start failed:', err));
     }, 1500);
     return () => clearTimeout(t);
   }, []);

@@ -6,7 +6,7 @@
 // in a text box.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Palette, Image as ImageIcon, Smile } from 'lucide-react';
+import { Palette, Image as ImageIcon, Smile, Box } from 'lucide-react';
 import { createStudioStore } from '../../creative/studioStore.js';
 import { shouldHandleShortcut, historyActionFor, ctrlActionFor, studioActionFor, nextBrushSize } from '../../creative/shortcuts.js';
 import { TOOLS, toolForKey, toolContext } from '../../creative/tools/index.js';
@@ -40,6 +40,8 @@ import { classifyDrop, openImageFile, placeImage, scaledNotice } from '../../cre
 import { startRecovery, listRecovery, takeRecovery, clearRecovery } from '../../creative/io/recovery.js';
 import RecoveryPrompt from './creative/RecoveryPrompt.jsx';
 import OpenReport from './creative/OpenReport.jsx';
+import GenerativeFillBar from './creative/GenerativeFillBar.jsx';
+import { sendImageTo3DMockup } from '../../services/media/creativeBridge.js';
 
 const TABS = [
   { id: 'paint', label: 'Paint', icon: Palette, on: 'bg-cyan-600' },
@@ -133,6 +135,19 @@ export default function CreativeStudioWindow({ props: windowProps = null } = {})
   const [closing, setClosing] = useState(null);
   const [zoom, setZoom] = useState(1);
   const [budgets, setBudgets] = useState(null);
+  const [genFillReqId, setGenFillReqId] = useState(0);
+
+  const sendCanvasTo3DMockup = useCallback(() => {
+    const session = store.active();
+    if (!session?.compositor?.canvas) return;
+    const compCanvas = session.compositor.canvas();
+    const c = document.createElement('canvas');
+    c.width = compCanvas.width;
+    c.height = compCanvas.height;
+    c.getContext('2d').drawImage(compCanvas, 0, 0);
+    sendImageTo3DMockup({ imageUrl: c.toDataURL('image/png'), title: session.doc.name || 'Artwork' });
+    store.notify('Sent flattened artwork to 3D Product Mockup Studio!');
+  }, [store]);
 
   // Memory budgets sized to this PC (and any saved overrides).
   const applyBudgets = useCallback((next) => {
@@ -324,28 +339,44 @@ export default function CreativeStudioWindow({ props: windowProps = null } = {})
           </div>
           <FileMenu store={store} onNew={() => setNewDocOpen(true)} onOpen={openFile} onSave={() => save()} onDownload={download} onExport={() => setExportOpen(true)} onResize={setResizeDialog} />
         </div>
-        <div role="tablist" aria-label="Workspace" className="flex items-center bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/60 text-xs">
-          {TABS.map(({ id, label, icon: Icon, on }) => (
+        <div className="flex items-center gap-2">
+          {hasDocument && (
             <button
-              key={id} type="button" role="tab" aria-selected={tab === id} data-tab={id}
-              onClick={() => store.setTab(id)}
-              className={`px-3 py-1 rounded-md font-bold flex items-center gap-1.5 transition-colors ${tab === id ? `${on} text-white` : 'text-slate-400 hover:text-slate-200'}`}
+              type="button"
+              data-action="send-to-3d-mockup"
+              onClick={sendCanvasTo3DMockup}
+              className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-semibold flex items-center gap-1.5 transition"
             >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
+              <Box className="w-3.5 h-3.5" />
+              3D Mockup
             </button>
-          ))}
+          )}
+          <div role="tablist" aria-label="Workspace" className="flex items-center bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/60 text-xs">
+            {TABS.map(({ id, label, icon: Icon, on }) => (
+              <button
+                key={id} type="button" role="tab" aria-selected={tab === id} data-tab={id}
+                onClick={() => store.setTab(id)}
+                className={`px-3 py-1 rounded-md font-bold flex items-center gap-1.5 transition-colors ${tab === id ? `${on} text-white` : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </header>
 
       <DocumentTabs store={store} onNew={() => setNewDocOpen(true)} onClose={requestClose} onDropFiles={dropFiles} />
 
-      <div className="flex-1 min-h-0 flex">
+      <div className="flex-1 min-h-0 flex relative">
         {tab === 'paint' && <PaintPanel store={store} />}
-        {tab === 'photo' && <PhotoPanel store={store} onOpenResize={setResizeDialog} />}
+        {tab === 'photo' && <PhotoPanel store={store} onOpenResize={setResizeDialog} onRequestGenerativeFill={() => setGenFillReqId(n => n + 1)} />}
         {tab === 'meme' && <MemePanel store={store} />}
         {hasDocument ? (
-          <CanvasView store={store} rootRef={rootRef} overlay={overlay} isActive={studioActive} onZoom={setZoom} onDropFiles={dropFiles} />
+          <div className="flex-1 min-w-0 relative flex">
+            <CanvasView store={store} rootRef={rootRef} overlay={overlay} isActive={studioActive} onZoom={setZoom} onDropFiles={dropFiles} />
+            <GenerativeFillBar store={store} openRequestId={genFillReqId} />
+          </div>
         ) : (
           <div className="flex-1 flex items-center justify-center bg-[#0b0f19]">
             <div className="text-center space-y-3">

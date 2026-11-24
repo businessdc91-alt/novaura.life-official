@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- Smoke-test harness: mounts AutonomousVentureWindow with full Sovereign styles & real Dexie IndexedDB
+     so the live browser E2E test can drive every button, canvas, audio player, iframe storefront, and ZIP export. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Autonomous Venture Studio — Live Smoke Harness</title>
+    <style>html, body, #root { height: 100%; margin: 0; background: #020617; }</style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import '/src/index.css';
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { db } from '/src/database/sovereignDatabase.js';
+      import AutonomousVentureWindow from '/src/components/windows/AutonomousVentureWindow.jsx';
+
+      window.__sovereignDb = db;
+      const root = createRoot(document.getElementById('root'));
+      root.render(React.createElement(AutonomousVentureWindow));
+      window.__unmountVenture = () => root.unmount();
+    </script>
+  </body>
+</html>

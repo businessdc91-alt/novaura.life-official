@@ -141,9 +141,10 @@ export default function SovereignChatBar({
         }
       }
 
-      // 2. Autonomous Chain Logic Weaver Intent Matching
+      // 2. Chain Logic Weaver: only a clear command starts a chain; ordinary
+      // conversation matches nothing, runs nothing, and goes on to Aura.
       try {
-        const intentResult = await chainLogicWeaver.dispatchIntent(query);
+        const intentResult = await chainLogicWeaver.dispatchIntent(query, { strict: true, fallback: false });
         if (intentResult && intentResult.matched) {
           toast.success(`Intent Activated: Executing "${intentResult.chainName}"`);
           openApp('chain_weaver');

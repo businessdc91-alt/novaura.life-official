@@ -34,6 +34,15 @@ export function sendImageToMediaFoundry({ imageUrl, tab = 'video', title = '', p
   return dispatchAppHandoff('media_foundry', { sourceImageUrl: imageUrl, tab, title, prompt });
 }
 
+export function sendImageTo3DMockup({ imageUrl, productId = 'tcg_slab', title = '' }) {
+  return dispatchAppHandoff('media_foundry', {
+    sourceImageUrl: imageUrl,
+    tab: 'mockup3d',
+    productId,
+    title,
+  });
+}
+
 export function sendImageToCommerceStudio({ imageUrl, title = '', prompt = '' }) {
   return dispatchAppHandoff('commerce_studio', { assetUrl: imageUrl, title, prompt });
 }
