@@ -7,7 +7,7 @@ authors = ["you"]
 license = ""
 repository = ""
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 
 [[bin]]
 name = "app"
@@ -17,7 +17,8 @@ path = "src/main.rs"
 
 [lib]
 name = "app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: the app bin links the rlib. The template's mobile cdylib/staticlib were unused, and the cdylib broke the 65535 PE export-ordinal limit once Arti was added.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.1", features = [] }
@@ -35,6 +36,13 @@ base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 sha2 = "0.10"
 chacha20poly1305 = { version = "0.10.1", features = ["std"] }
+# Built-in Tor (tor.rs). TLS is rustls with the ring provider, installed once in run();
+# never native-tls or SChannel on a Tor path.
+arti-client = { version = "0.48", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "vanguards", "static-sqlite"] }
+tor-rtcompat = { version = "0.48", default-features = false, features = ["tokio", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+futures = "0.3"
+getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

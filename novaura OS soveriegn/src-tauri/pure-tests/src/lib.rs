@@ -18,6 +18,9 @@ pub mod sentinel_runner_rules;
 #[path = "../../src/repair_rules.rs"]
 pub mod repair_rules;
 
+#[path = "../../src/tor_status_rules.rs"]
+pub mod tor_status_rules;
+
 #[path = "../../src/aunlock_devices_rules.rs"]
 pub mod aunlock_devices_rules;
 

@@ -16,6 +16,8 @@ pub mod repair;
 mod password;
 pub mod profiles;
 mod transfers;
+pub mod tor;
+pub mod tor_status_rules;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -119,7 +121,7 @@ fn parse_license_timestamp(val: &Option<serde_json::Value>) -> Option<u64> {
     }
 }
 
-fn get_app_data_dir() -> PathBuf {
+pub(crate) fn get_app_data_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".to_string());
@@ -1868,6 +1870,8 @@ fn is_app_url(url: &tauri::Url) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // rustls's crypto provider for the whole process (Tor uses it): ring, chosen once.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // First, before any window: which profile's data this process opens.
     profiles::init_from_args();
     if !claim_single_instance() {
@@ -1909,6 +1913,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            tor::init(app.handle().clone());
             let handle = app.handle().clone();
             mesh_manager.set_app_handle(handle);
             let mesh_to_start = mesh_manager.clone();
@@ -1951,6 +1956,8 @@ pub fn run() {
             mesh_switch_room,
             probe_tor_socks_status,
             fetch_onion_raw,
+            tor::tor_status,
+            tor::tor_connect,
             probe_local_ai,
             query_local_ai_raw,
             local_ai_stream::query_local_ai_stream,
@@ -2032,6 +2039,7 @@ pub fn run() {
 /// music engine (when AI Engines says so) and the built-in AI. Calling it twice
 /// is harmless; the second call finds nothing left to stop.
 fn stop_local_engines() {
+    tor::shutdown();
     engines::shutdown();
     llm::shutdown();
 }
