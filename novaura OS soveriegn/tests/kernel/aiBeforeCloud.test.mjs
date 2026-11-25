@@ -79,3 +79,25 @@ test('without beforeCloud nothing changes', async () => {
   assert.equal(out, 'cloud');
   assert.equal(providerChat.mock.callCount(), 1);
 });
+
+test('a keyless cloud provider is never asked about', async () => {
+  providerChat.mock.resetCalls();
+  const ai = make(null);
+  ai._apiKeys.gemini = '';
+  ai._apiKeys.openrouter = '';
+  const beforeCloud = mock.fn(async () => true);
+  await assert.rejects(ai.chat(msgs, opts({ beforeCloud })), (err) => err.message !== 'CLOUD_DECLINED');
+  assert.equal(beforeCloud.mock.callCount(), 0);
+  assert.equal(providerChat.mock.callCount(), 0);
+});
+
+test('only keyed providers are asked about', async () => {
+  providerChat.mock.resetCalls();
+  const ai = make(null);
+  ai._apiKeys.gemini = '';
+  const asked = [];
+  const out = await ai.chat(msgs, opts({ beforeCloud: async (n) => { asked.push(n); return true; } }));
+  assert.deepEqual(asked, ['OpenRouter']);
+  assert.equal(providerChat.mock.callCount(), 1);
+  assert.equal(out, 'cloud');
+});

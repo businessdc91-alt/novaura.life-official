@@ -215,6 +215,8 @@ export class AISubsystem {
             throw new Error(`Cloud provider ${provider} blocked by Strict Air-Gapped Local-Only AI Lock.`);
           }
           // Asked once per call, only when a cloud provider is actually about to be used.
+          // A provider with no key can't be used, so it is skipped without a warning.
+          if (typeof options.beforeCloud === 'function' && !this._cloudKey(provider)) continue;
           if (typeof options.beforeCloud === 'function' && !cloudApproved) {
             const ok = await options.beforeCloud(getProvider(provider)?.name || provider);
             if (!ok) {
