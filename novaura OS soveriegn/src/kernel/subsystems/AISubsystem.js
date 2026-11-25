@@ -168,6 +168,7 @@ export class AISubsystem {
     }
 
     let lastError = null;
+    let cloudApproved = false;
 
     for (const provider of chain) {
       try {
@@ -213,6 +214,16 @@ export class AISubsystem {
             this._kernel?.sentinel?.logEvent('cloud_egress_blocked', 'ai_subsystem', 'warning', { provider });
             throw new Error(`Cloud provider ${provider} blocked by Strict Air-Gapped Local-Only AI Lock.`);
           }
+          // Asked once per call, only when a cloud provider is actually about to be used.
+          if (typeof options.beforeCloud === 'function' && !cloudApproved) {
+            const ok = await options.beforeCloud(getProvider(provider)?.name || provider);
+            if (!ok) {
+              const declined = new Error('CLOUD_DECLINED');
+              declined.cloudDeclined = true;
+              throw declined;
+            }
+            cloudApproved = true;
+          }
           result = await providerChat(provider, effectiveMessages, (name) => this._cloudKey(name), {
             ...effectiveOptions,
             onSecretsRedacted: (findings) => {
@@ -235,6 +246,7 @@ export class AISubsystem {
         }
         console.warn(`[AISubsystem] Provider ${provider} returned an empty reply. Trying next in chain...`);
       } catch (err) {
+        if (err?.cloudDeclined) throw err;
         lastError = err;
         console.warn(`[AISubsystem] Provider ${provider} failed: ${err.message}. Trying next in chain...`);
       }
