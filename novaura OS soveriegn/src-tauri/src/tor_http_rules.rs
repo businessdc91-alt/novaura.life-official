@@ -140,12 +140,20 @@ pub enum Kind {
     File,
 }
 
-/// The MIME essence (`type/subtype`, lowercase, trimmed), or `""` when missing or unknown.
-/// A comma means several types, and WebView2 would render the last valid one (Fetch's
-/// "extract a MIME type"), so none of them can be trusted.
+/// RFC 9110 `token`: one or more tchars.
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// The MIME essence (`type/subtype`, lowercase), or `""` when missing or unknown. A comma
+/// means several types, and WebView2 would render the last valid one (Fetch's "extract a
+/// MIME type"). Before the `;`, only exactly `token "/" token` counts: Chromium ends the
+/// type at whitespace or `(`, so `image/svg+xml (x)` would render as SVG.
 fn mime_essence(content_type: Option<&str>) -> String {
-    match content_type {
-        Some(c) if !c.contains(',') => c.split(';').next().unwrap_or("").trim().to_ascii_lowercase(),
+    let Some(c) = content_type.filter(|c| !c.contains(',')) else { return String::new() };
+    let essence = c.split(';').next().unwrap_or("").trim_matches([' ', '\t']).to_ascii_lowercase();
+    match essence.split_once('/') {
+        Some((t, s)) if is_token(t) && is_token(s) => essence,
         _ => String::new(),
     }
 }
@@ -201,14 +209,14 @@ fn hsts_sets_policy(value: &str) -> bool {
 }
 
 /// Only `Content-Type` and `Content-Language` pass through (the first of each, canonical
-/// names, control-character-free; a Content-Type listing several types, with a comma, is
-/// dropped). The site's CSP, X-Frame-Options, Alt-Svc, Link, HSTS, CORS and everything else
+/// names, control-character-free; a Content-Type that lists several types or isn't
+/// `type/subtype` is dropped). The site's CSP, X-Frame-Options, Alt-Svc, Link, HSTS, CORS and everything else
 /// are dropped. HSTS counts only over https, and only the first such header is read
 /// (RFC 6797 §8.1).
 pub fn filter_response_headers(raw: &[(String, String)], is_https: bool) -> FilteredResponse {
     let first = |name: &str| raw.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
     let passed = |name: &str| first(name).filter(|v| !v.is_empty() && clean(v)).map(str::to_string);
-    let content_type = passed("content-type").filter(|v| !v.contains(','));
+    let content_type = passed("content-type").filter(|v| !mime_essence(Some(v)).is_empty());
     let mut headers = Vec::new();
     if let Some(ct) = &content_type {
         headers.push(("Content-Type".to_string(), ct.clone()));
@@ -572,6 +580,17 @@ mod tests {
         assert_eq!(classify(Dest::Document, Some("IMAGE/SVG+XML; charset=x"), None), Kind::Html);
         assert_eq!(classify(Dest::Document, Some("image/png"), None), Kind::Passthrough);
         assert_eq!(classify(Dest::Image, Some("image/svg+xml"), None), Kind::Passthrough);
+    }
+    // Fix round 2: Chromium ends the type at whitespace or `(`, so anything that isn't exactly
+    // token "/" token before the `;` is unknown to us (a Document is then rewritten).
+    #[test] fn malformed_mime_types_are_unknown() {
+        for ct in ["image/svg+xml (x)", "image/svg+xml x", "image/svg+xml\tx", "text/html x", "image/png (comment)"] {
+            assert_eq!(classify(Dest::Document, Some(ct), None), Kind::Html, "{ct:?}");
+        }
+        assert_eq!(classify(Dest::Document, Some("image/png; charset=x"), None), Kind::Passthrough);
+        assert_eq!(classify(Dest::Document, Some("text/html ; charset=utf-8"), None), Kind::Html);
+        let f = filter_response_headers(&hdrs(&[("Content-Type","image/svg+xml (x)"),("Content-Language","en")]), true);
+        assert_eq!(f.content_type, None); assert_eq!(get(&f.headers, "Content-Type"), None); assert_eq!(get(&f.headers, "Content-Language"), Some("en"));
     }
     #[test] fn classify_covers_every_document_arm() {
         assert_eq!(classify(Dest::Document, Some("text/plain"), None), Kind::Passthrough);
