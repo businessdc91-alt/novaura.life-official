@@ -9,9 +9,11 @@
 //!
 //! When each start may run, how long it may take and what may change after shutdown
 //! are decided by `tor_status_rules::Lifecycle`; this file carries those decisions out.
-//! Without a network Arti's `bootstrap()` never returns (it keeps retrying), so a start
-//! fails when its budget runs out while Arti keeps trying, and a retry waits for that
-//! same attempt.
+//! Without a network Arti's `bootstrap()` keeps retrying, with waits that grow, for a
+//! long time before it gives up. So a start fails when its 180 s budget runs out, and a
+//! retry aborts that attempt and starts over with a fresh client, which starts Arti's
+//! waits over too. A client whose bootstrap didn't reach Ready is never bootstrapped
+//! again (Arti can then return early with no directory).
 //!
 //! Arti talks to relays over rustls. Its crypto provider (ring) is installed once at the
 //! top of `run()`, before anything here runs; never native-tls or SChannel.
@@ -135,45 +137,48 @@ pub async fn tor_connect() -> TorStatus {
 }
 
 /// Starts (or retries) when the lifecycle allows it, and returns the status after.
-/// Each start gets its own budget timer; a new bootstrap runs only if the last one
-/// has ended.
+/// Under one lock: a retry aborts the previous attempt and takes its client, then the
+/// new attempt and its budget timer are spawned and the attempt's handle is stored, so
+/// `shutdown` always aborts the attempt that is actually running.
 fn start() -> TorStatus {
     let Some(m) = MANAGER.get() else { return TorStatus::Off };
-    let (started, now) = {
+    let (now, replaced) = {
         let mut state = lock(m);
-        let started = state.life.start();
-        (started, state.life.status().clone())
+        let Some(started) = state.life.start() else { return state.life.status().clone() };
+        let mut replaced = None;
+        if started.replace_previous {
+            if let Some(attempt) = state.attempt.take() {
+                attempt.abort();
+            }
+            replaced = state.client.take();
+        }
+        let generation = started.generation;
+        state.attempt = Some(tauri::async_runtime::spawn(bootstrap(m, generation)));
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(BOOTSTRAP_BUDGET).await;
+            if apply(m, |life| life.budget_spent(generation)) {
+                log::warn!("Tor: {TIMEOUT_REASON}");
+            }
+        });
+        (state.life.status().clone(), replaced)
     };
-    let Some(started) = started else { return now };
+    // The replaced client goes outside the lock; aborting its attempt released the
+    // state lock, and Arti's own tasks for it wind down on their own.
+    drop(replaced);
     announce(m, now.clone());
-    if started.run_attempt {
-        let attempt = tauri::async_runtime::spawn(bootstrap(m));
-        let mut state = lock(m);
-        if state.life.is_stopped() {
-            attempt.abort();
-        } else {
-            state.attempt = Some(attempt);
-        }
-    }
-    let generation = started.generation;
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(BOOTSTRAP_BUDGET).await;
-        if apply(m, |life| life.budget_spent(generation)) {
-            log::warn!("Tor: {TIMEOUT_REASON}");
-        }
-    });
     now
 }
 
-/// One Arti attempt: creates the client if there is none yet, then bootstraps it,
-/// forwarding Arti's progress until the bootstrap finishes.
-async fn bootstrap(m: &'static TorManager) {
-    let client = match current_or_new_client(m) {
+/// Attempt `generation`: creates a fresh client, then bootstraps it, forwarding Arti's
+/// progress until the bootstrap finishes. Once a later start or `shutdown` has replaced
+/// it, nothing it reports changes the status.
+async fn bootstrap(m: &'static TorManager, generation: u64) {
+    let client = match new_client(m, generation) {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(reason) => {
             log::warn!("Tor: {reason}");
-            apply(m, |life| life.attempt_failed(&reason));
+            apply(m, |life| life.attempt_failed(generation, &reason));
             return;
         }
     };
@@ -185,36 +190,33 @@ async fn bootstrap(m: &'static TorManager) {
             tokio::select! {
                 outcome = &mut bootstrap => break outcome,
                 Some(event) = events.next() => {
-                    apply(m, |life| life.progress(event.as_frac(), &event.to_string()));
+                    apply(m, |life| life.progress(generation, event.as_frac(), &event.to_string()));
                 }
             }
         }
     };
     match outcome {
         Ok(()) => {
-            log::info!("Tor: ready");
-            apply(m, Lifecycle::attempt_ready);
+            if apply(m, |life| life.attempt_ready(generation)) {
+                log::info!("Tor: ready");
+            }
         }
         Err(e) => {
             let reason = format!("Couldn't connect to Tor: {e}");
             log::warn!("Tor: {reason}");
-            apply(m, |life| life.attempt_failed(&reason));
+            apply(m, |life| life.attempt_failed(generation, &reason));
         }
     }
 }
 
-/// The existing client (a retry after a failure reuses it, since a second client
-/// couldn't take the state directory's lock), or a new one. `None` once Sovereign is
-/// shutting Tor down: a client made meanwhile is dropped, not kept.
-fn current_or_new_client(m: &TorManager) -> Result<Option<Client>, String> {
-    {
-        let state = lock(m);
-        if state.life.is_stopped() {
-            return Ok(None);
-        }
-        if let Some(c) = state.client.clone() {
-            return Ok(Some(c));
-        }
+/// A new client on the same state and cache directories. If the replaced client still
+/// holds their locks, Arti copes: the state opens read-only until the lock frees, and
+/// the directory cache waits for its previous owner. It is stored only while attempt
+/// `generation` is still current; otherwise (a retry or `shutdown` came first) it is
+/// dropped and `None` returned.
+fn new_client(m: &TorManager, generation: u64) -> Result<Option<Client>, String> {
+    if !lock(m).life.accepts(generation) {
+        return Ok(None);
     }
     let dir = crate::get_app_data_dir().join("tor");
     let config = TorClientConfigBuilder::from_directories(dir.join("state"), dir.join("cache"))
@@ -225,7 +227,7 @@ fn current_or_new_client(m: &TorManager) -> Result<Option<Client>, String> {
         .create_unbootstrapped()
         .map_err(|e| format!("Couldn't start Tor: {e}"))?;
     let mut state = lock(m);
-    if state.life.is_stopped() {
+    if !state.life.accepts(generation) {
         return Ok(None);
     }
     state.client = Some(client.clone());

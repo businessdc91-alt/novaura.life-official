@@ -13,8 +13,9 @@ pub const BOOTSTRAP_BUDGET: Duration = Duration::from_secs(180);
 /// The status message while a start waits for Arti's first progress report.
 pub const STARTING: &str = "Starting Tor";
 
-/// Why a start failed when its budget ran out. Arti keeps trying in the background
-/// (it never gives up on a network failure), so Tor can still connect later on its own.
+/// Why a start failed when its budget ran out. Its attempt keeps running until a retry
+/// replaces it (Arti retries for a long time before giving up), so Tor can still
+/// connect on its own.
 pub const TIMEOUT_REASON: &str =
     "Couldn't reach the Tor network within 3 minutes. Sovereign keeps trying; check the internet connection.";
 
@@ -60,32 +61,32 @@ impl TorStatus {
     }
 }
 
-/// What a start decided.
+/// What a start decided. Every start runs a new Arti attempt with a client of its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Started {
-    /// Identifies this start, so only its own budget timer can fail it.
+    /// Identifies this start and its attempt: only they can change the status.
     pub generation: u64,
-    /// Whether to run a new Arti bootstrap. False when the last attempt is still
-    /// running (Arti keeps trying with no network): the retry then waits for that
-    /// attempt, because calling Arti's `bootstrap()` while one is pending returns
-    /// early with no directory.
-    pub run_attempt: bool,
+    /// Abort the previous attempt and drop its client first (every retry does). A client
+    /// whose bootstrap didn't reach Ready is never bootstrapped again: calling Arti's
+    /// `bootstrap()` again can return early with no directory, and the old attempt may
+    /// be asleep on a long backoff that a fresh client starts over.
+    pub replace_previous: bool,
 }
 
 /// The status plus what decides each change to it. Every method that changes the
 /// status returns the new status, for the caller to announce; `None` means nothing
-/// changed. After `stop` nothing starts and nothing changes.
+/// changed. Only the latest start's attempt counts, and after `stop` nothing starts
+/// and nothing changes.
 #[derive(Debug)]
 pub struct Lifecycle {
     status: TorStatus,
     stopped: bool,
     starts: u64,
-    attempt_running: bool,
 }
 
 impl Lifecycle {
     pub fn new() -> Self {
-        Lifecycle { status: TorStatus::Off, stopped: false, starts: 0, attempt_running: false }
+        Lifecycle { status: TorStatus::Off, stopped: false, starts: 0 }
     }
 
     pub fn status(&self) -> &TorStatus {
@@ -97,39 +98,46 @@ impl Lifecycle {
         self.stopped
     }
 
-    /// Starts connecting, when Tor is off or failed and not stopped.
+    /// Whether `generation`'s attempt is still the current one, so it may store its client.
+    pub fn accepts(&self, generation: u64) -> bool {
+        !self.stopped && generation == self.starts
+    }
+
+    /// Starts connecting, when Tor is off or failed and not stopped. A ready client is
+    /// never replaced.
     pub fn start(&mut self) -> Option<Started> {
         if self.stopped || !self.status.may_start() {
             return None;
         }
+        let replace_previous = self.starts > 0;
         self.starts += 1;
         self.status = self.status.on_progress(0.0, STARTING);
-        let run_attempt = !self.attempt_running;
-        self.attempt_running = true;
-        Some(Started { generation: self.starts, run_attempt })
+        Some(Started { generation: self.starts, replace_previous })
     }
 
     /// Arti's progress. It shows only while connecting: never over a failure (which
     /// only a new start clears) or once ready.
-    pub fn progress(&mut self, fraction: f32, message: &str) -> Option<TorStatus> {
-        if !matches!(self.status, TorStatus::Connecting { .. }) {
+    pub fn progress(&mut self, generation: u64, fraction: f32, message: &str) -> Option<TorStatus> {
+        if !self.accepts(generation) || !matches!(self.status, TorStatus::Connecting { .. }) {
             return None;
         }
         let next = self.status.on_progress(fraction, message);
         self.set(next)
     }
 
-    /// Arti's bootstrap succeeded, even after the budget ran out.
-    pub fn attempt_ready(&mut self) -> Option<TorStatus> {
-        self.attempt_running = false;
+    /// Arti's bootstrap succeeded, even after the budget ran out (until a retry
+    /// replaces the attempt).
+    pub fn attempt_ready(&mut self, generation: u64) -> Option<TorStatus> {
+        if !self.accepts(generation) {
+            return None;
+        }
         let next = self.status.on_ready();
         self.set(next)
     }
 
     /// The attempt ended in an error (Arti's, or the client couldn't be created).
-    pub fn attempt_failed(&mut self, reason: &str) -> Option<TorStatus> {
-        self.attempt_running = false;
-        if self.status == TorStatus::Ready {
+    pub fn attempt_failed(&mut self, generation: u64, reason: &str) -> Option<TorStatus> {
+        if !self.accepts(generation) || self.status == TorStatus::Ready {
             return None;
         }
         let next = self.status.on_error(reason);
@@ -139,7 +147,7 @@ impl Lifecycle {
     /// Start `generation`'s budget ran out. It fails only that start, and only while
     /// it is still connecting.
     pub fn budget_spent(&mut self, generation: u64) -> Option<TorStatus> {
-        if generation != self.starts || !matches!(self.status, TorStatus::Connecting { .. }) {
+        if !self.accepts(generation) || !matches!(self.status, TorStatus::Connecting { .. }) {
             return None;
         }
         let next = self.status.on_error(TIMEOUT_REASON);
@@ -212,11 +220,13 @@ mod tests {
         assert_eq!(life.start(), None);
         assert_eq!(life.status(), &TorStatus::Off);
 
-        // Stopped while connecting: a later need can't start Tor again.
+        // Stopped while connecting: a later need can't start Tor again, and the attempt
+        // that was running may not keep a client.
         let mut life = Lifecycle::new();
-        assert!(life.start().is_some());
+        let started = life.start().unwrap();
         life.stop();
         assert!(life.is_stopped());
+        assert!(!life.accepts(started.generation));
         assert_eq!(life.status(), &TorStatus::Off);
         assert_eq!(life.start(), None);
     }
@@ -224,79 +234,89 @@ mod tests {
     #[test]
     fn no_status_write_after_stop() {
         let mut life = Lifecycle::new();
-        let started = life.start().unwrap();
+        let g = life.start().unwrap().generation;
         life.stop();
-        assert_eq!(life.progress(0.5, "late"), None);
-        assert_eq!(life.attempt_ready(), None);
-        assert_eq!(life.attempt_failed("couldn't create the client"), None);
-        assert_eq!(life.budget_spent(started.generation), None);
+        assert_eq!(life.progress(g, 0.5, "late"), None);
+        assert_eq!(life.attempt_ready(g), None);
+        assert_eq!(life.attempt_failed(g, "couldn't create the client"), None);
+        assert_eq!(life.budget_spent(g), None);
         assert_eq!(life.status(), &TorStatus::Off);
     }
 
     #[test]
     fn a_start_connects_and_announces_each_change() {
         let mut life = Lifecycle::new();
-        assert_eq!(life.start(), Some(Started { generation: 1, run_attempt: true }));
+        // The first start has nothing to replace.
+        assert_eq!(life.start(), Some(Started { generation: 1, replace_previous: false }));
+        assert!(life.accepts(1));
         assert_eq!(life.status(), &connecting(STARTING));
         assert_eq!(
-            life.progress(0.425, "Fetching consensus"),
+            life.progress(1, 0.425, "Fetching consensus"),
             Some(TorStatus::Connecting { percent: 43, message: "Fetching consensus".into() })
         );
-        assert_eq!(life.progress(0.425, "Fetching consensus"), None, "unchanged: nothing to announce");
-        assert_eq!(life.attempt_ready(), Some(TorStatus::Ready));
-        // Connecting or ready: a second need starts nothing.
+        assert_eq!(life.progress(1, 0.425, "Fetching consensus"), None, "unchanged: nothing to announce");
+        assert_eq!(life.attempt_ready(1), Some(TorStatus::Ready));
+        // Connecting or ready: a second need starts nothing, so a ready client is never replaced.
         assert_eq!(life.start(), None);
     }
 
     #[test]
-    fn failure_is_retried_with_a_new_attempt() {
+    fn a_retry_after_an_error_starts_over_with_a_fresh_client() {
         let mut life = Lifecycle::new();
         life.start();
         assert_eq!(
-            life.attempt_failed("no network"),
+            life.attempt_failed(1, "no network"),
             Some(TorStatus::Failed { reason: "no network".into() })
         );
-        // Arti's attempt has ended, so the retry runs a new one.
-        assert_eq!(life.start(), Some(Started { generation: 2, run_attempt: true }));
+        // Never bootstrap again a client whose bootstrap failed: Arti may have lost its
+        // download schedule, and would then report ready with no directory.
+        assert_eq!(life.start(), Some(Started { generation: 2, replace_previous: true }));
         assert_eq!(life.status(), &connecting(STARTING));
     }
 
     #[test]
-    fn spent_budget_fails_and_a_retry_waits_for_the_running_attempt() {
+    fn a_retry_after_the_budget_replaces_the_running_attempt() {
         let mut life = Lifecycle::new();
-        let first = life.start().unwrap();
-        assert_eq!(
-            life.budget_spent(first.generation),
-            Some(TorStatus::Failed { reason: TIMEOUT_REASON.into() })
-        );
+        let first = life.start().unwrap().generation;
+        assert_eq!(life.budget_spent(first), Some(TorStatus::Failed { reason: TIMEOUT_REASON.into() }));
         // Arti is still trying; its progress doesn't hide the failure.
-        assert_eq!(life.progress(0.5, "still trying"), None);
-        // The retry gets a new budget but no second bootstrap (one would return early with
-        // no directory, so Tor would look ready when it isn't).
+        assert_eq!(life.progress(first, 0.5, "still trying"), None);
+        // The retry replaces that attempt and its client: the old one may be asleep on a
+        // long backoff, and a fresh client starts Arti's waits over.
         let retry = life.start().unwrap();
-        assert_eq!(retry, Started { generation: 2, run_attempt: false });
+        assert_eq!(retry, Started { generation: 2, replace_previous: true });
         assert_eq!(life.status(), &connecting(STARTING));
-        // The first start's timer can't fail the retry; the retry's own can.
-        assert_eq!(life.budget_spent(first.generation), None);
+        // Whatever the replaced attempt still reports changes nothing, and it may not
+        // store a client.
+        assert!(!life.accepts(first));
+        assert!(life.accepts(retry.generation));
+        assert_eq!(life.progress(first, 0.9, "old"), None);
+        assert_eq!(life.attempt_ready(first), None);
+        assert_eq!(life.attempt_failed(first, "old"), None);
+        assert_eq!(life.budget_spent(first), None);
+        assert_eq!(life.status(), &connecting(STARTING));
+        // The retry's own budget can fail it.
         assert!(life.budget_spent(retry.generation).is_some());
     }
 
     #[test]
     fn late_success_after_the_budget_is_ready() {
         let mut life = Lifecycle::new();
-        let started = life.start().unwrap();
-        life.budget_spent(started.generation);
-        assert_eq!(life.attempt_ready(), Some(TorStatus::Ready));
+        let g = life.start().unwrap().generation;
+        life.budget_spent(g);
+        // No retry yet: the attempt is still the current one.
+        assert_eq!(life.attempt_ready(g), Some(TorStatus::Ready));
     }
 
     #[test]
     fn ready_is_not_downgraded() {
         let mut life = Lifecycle::new();
-        let started = life.start().unwrap();
-        life.attempt_ready();
-        assert_eq!(life.progress(0.5, "late"), None);
-        assert_eq!(life.budget_spent(started.generation), None);
-        assert_eq!(life.attempt_failed("late"), None);
+        let g = life.start().unwrap().generation;
+        life.attempt_ready(g);
+        assert_eq!(life.progress(g, 0.5, "late"), None);
+        assert_eq!(life.budget_spent(g), None);
+        assert_eq!(life.attempt_failed(g, "late"), None);
+        assert_eq!(life.start(), None);
         assert_eq!(life.status(), &TorStatus::Ready);
     }
 
