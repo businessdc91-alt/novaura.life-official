@@ -24,6 +24,9 @@ pub mod tor_status_rules;
 #[path = "../../src/tor_url_rules.rs"]
 pub mod tor_url_rules;
 
+#[path = "../../src/tor_tls_rules.rs"]
+pub mod tor_tls_rules;
+
 #[path = "../../src/aunlock_devices_rules.rs"]
 pub mod aunlock_devices_rules;
 
