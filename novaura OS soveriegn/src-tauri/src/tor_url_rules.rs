@@ -129,20 +129,27 @@ pub fn is_refused_host(host: &str) -> Option<String> {
     None
 }
 
+/// What both directions require of a target: http(s), no userinfo, a host, and not a
+/// refused host. Shared so `from_torweb` never yields what `to_torweb` would refuse.
+fn check_target(url: &url::Url) -> Result<(), TorwebParseError> {
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return Err(TorwebParseError::NotATarget);
+    }
+    let host = url.host_str().ok_or(TorwebParseError::NotATarget)?;
+    match is_refused_host(host) {
+        Some(reason) => Err(TorwebParseError::Refused(reason)),
+        None => Ok(()),
+    }
+}
+
 /// The torweb URL for `target`, or `None` when it can't be mapped: not http(s), has
 /// userinfo, no host, or a refused host. Path and query are copied as they are; the
 /// fragment is dropped and default ports are omitted.
 pub fn to_torweb(token: &str, role: FrameRole, target: &url::Url) -> Option<String> {
-    if !valid_token(token) || !matches!(target.scheme(), "http" | "https") {
-        return None;
-    }
-    if !target.username().is_empty() || target.password().is_some() {
+    if !valid_token(token) || check_target(target).is_err() {
         return None;
     }
     let host = target.host_str()?;
-    if is_refused_host(host).is_some() {
-        return None;
-    }
     let suffix = if role == FrameRole::Nested { ".n" } else { "" };
     let mut out = format!("{TORWEB_ORIGIN}/{token}{suffix}/{}/{host}", target.scheme());
     if let Some(p) = target.port() {
@@ -158,6 +165,11 @@ pub fn to_torweb(token: &str, role: FrameRole, target: &url::Url) -> Option<Stri
 
 /// Maps the path-and-query after the torweb origin (it starts with `/`) back to the real URL.
 pub fn from_torweb(path_and_query: &str) -> Result<TorwebTarget, TorwebParseError> {
+    // Url::parse silently strips tab/LF/CR, which can turn a harmless-looking authority
+    // into one with userinfo, so no control characters or spaces are accepted at all.
+    if path_and_query.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(TorwebParseError::NotATarget);
+    }
     let (path, query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (path_and_query, None),
@@ -190,10 +202,7 @@ pub fn from_torweb(path_and_query: &str) -> Result<TorwebTarget, TorwebParseErro
         full.push_str(q);
     }
     let url = url::Url::parse(&full).map_err(|_| TorwebParseError::NotATarget)?;
-    let host = url.host_str().ok_or(TorwebParseError::NotATarget)?;
-    if let Some(reason) = is_refused_host(host) {
-        return Err(TorwebParseError::Refused(reason));
-    }
+    check_target(&url)?;
     Ok(TorwebTarget { token: token.to_string(), role, url })
 }
 
@@ -260,6 +269,17 @@ mod tests {
         assert_eq!(from_torweb("/about?x=1"), Err(TorwebParseError::BadToken));
         for p in [format!("/{TOK}/about"), format!("/{TOK}/ftp/a.com/"), format!("/{TOK}/https/")] {
             assert_eq!(from_torweb(&p), Err(TorwebParseError::NotATarget), "{p}");
+        }
+    }
+    #[test] fn control_chars_and_userinfo_are_not_targets() {
+        for p in [
+            format!("/{TOK}/https/\t/user:pw@example.com/"),
+            format!("/{TOK}/https/\n/paypal.com@example.com/x"),
+            format!("/{TOK}/https/\r\n/paypal.com@example.com/x"),
+            format!("/{TOK}/https/example.com/a b"),
+            format!("/{TOK}/https/example.com/a\u{7f}b"),
+        ] {
+            assert_eq!(from_torweb(&p), Err(TorwebParseError::NotATarget), "{p:?}");
         }
     }
     #[test] fn non_http_schemes_are_not_mapped() {
