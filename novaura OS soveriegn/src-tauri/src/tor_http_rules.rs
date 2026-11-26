@@ -130,7 +130,7 @@ pub fn build_request_headers(
 /// How a response body is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Rewritten as a Tor page.
+    /// Rewritten as a Tor page and served as `text/html` (SVG documents included).
     Html,
     /// Rewritten as a stylesheet.
     Css,
@@ -140,8 +140,21 @@ pub enum Kind {
     File,
 }
 
+/// The MIME essence (`type/subtype`, lowercase, trimmed), or `""` when missing or unknown.
+/// A comma means several types, and WebView2 would render the last valid one (Fetch's
+/// "extract a MIME type"), so none of them can be trusted.
+fn mime_essence(content_type: Option<&str>) -> String {
+    match content_type {
+        Some(c) if !c.contains(',') => c.split(';').next().unwrap_or("").trim().to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// A Document with no or an unknown type is rewritten, never passed through raw: the
+/// rewriter is what removes what CSP doesn't cover (`<link rel=preconnect>` and the like).
+/// Other dests can't become documents, so an unknown type there is passed through.
 pub fn classify(dest: Dest, content_type: Option<&str>, content_disposition: Option<&str>) -> Kind {
-    let mime = content_type.and_then(|c| c.split(';').next()).unwrap_or("").trim().to_ascii_lowercase();
+    let mime = mime_essence(content_type);
     let attachment = content_disposition
         .and_then(|d| d.split(';').next())
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("attachment"));
@@ -155,7 +168,8 @@ pub fn classify(dest: Dest, content_type: Option<&str>, content_disposition: Opt
         return Kind::Passthrough;
     }
     match mime.as_str() {
-        "" | "text/html" | "application/xhtml+xml" => Kind::Html,
+        // An SVG document is live markup that can hold XHTML elements, so it is rewritten too.
+        "" | "text/html" | "application/xhtml+xml" | "image/svg+xml" => Kind::Html,
         "text/plain" => Kind::Passthrough,
         m if m.starts_with("image/") => Kind::Passthrough,
         _ => Kind::File,
@@ -187,13 +201,14 @@ fn hsts_sets_policy(value: &str) -> bool {
 }
 
 /// Only `Content-Type` and `Content-Language` pass through (the first of each, canonical
-/// names, control-character-free). The site's CSP, X-Frame-Options, Alt-Svc, Link, HSTS,
-/// CORS and everything else are dropped. HSTS counts only over https, and only the first
-/// such header is read (RFC 6797 §8.1).
+/// names, control-character-free; a Content-Type listing several types, with a comma, is
+/// dropped). The site's CSP, X-Frame-Options, Alt-Svc, Link, HSTS, CORS and everything else
+/// are dropped. HSTS counts only over https, and only the first such header is read
+/// (RFC 6797 §8.1).
 pub fn filter_response_headers(raw: &[(String, String)], is_https: bool) -> FilteredResponse {
     let first = |name: &str| raw.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
     let passed = |name: &str| first(name).filter(|v| !v.is_empty() && clean(v)).map(str::to_string);
-    let content_type = passed("content-type");
+    let content_type = passed("content-type").filter(|v| !v.contains(','));
     let mut headers = Vec::new();
     if let Some(ct) = &content_type {
         headers.push(("Content-Type".to_string(), ct.clone()));
@@ -537,6 +552,37 @@ mod tests {
         let nest = |n: usize| (0..n).fold(b"hello tor".to_vec(), |b, _| gzip(&b));
         assert_eq!(decode_body(Some("gzip, gzip, gzip, gzip, gzip"), nest(5), 1 << 20), Ok(b"hello tor".to_vec()));
         assert!(matches!(decode_body(Some("gzip, gzip, gzip, gzip, gzip, gzip"), nest(6), 1 << 20), Err(BodyError::Corrupt(_))));
+    }
+    // Fix round 1: WebView2 splits Content-Type on commas and keeps the last valid type, so a
+    // comma type is unknown to us; an unknown Document is rewritten, never passed through raw.
+    #[test] fn comma_content_types_are_unknown() {
+        assert_ne!(classify(Dest::Document, Some("image/png, text/html"), None), Kind::Passthrough);
+        assert_eq!(classify(Dest::Document, Some("image/png, text/html"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some(" Text/Plain ,text/html"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some("application/pdf, text/html"), None), Kind::Html);
+        assert_eq!(classify(Dest::Image, Some("image/png, text/html"), None), Kind::Passthrough);
+        assert_eq!(classify(Dest::Style, Some("text/css, text/html"), None), Kind::Passthrough);
+        let f = filter_response_headers(&hdrs(&[("Content-Type","image/png, text/html"),("Content-Language","en")]), true);
+        assert_eq!(f.content_type, None); assert_eq!(get(&f.headers, "Content-Type"), None); assert_eq!(get(&f.headers, "Content-Language"), Some("en"));
+    }
+    // A Document served as SVG is a live document that can hold XHTML (<link rel=preconnect>),
+    // so it goes through the rewriter; SVG as an image loads nothing and stays as it is.
+    #[test] fn svg_documents_are_rewritten() {
+        assert_eq!(classify(Dest::Document, Some("image/svg+xml"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some("IMAGE/SVG+XML; charset=x"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some("image/png"), None), Kind::Passthrough);
+        assert_eq!(classify(Dest::Image, Some("image/svg+xml"), None), Kind::Passthrough);
+    }
+    #[test] fn classify_covers_every_document_arm() {
+        assert_eq!(classify(Dest::Document, Some("text/plain"), None), Kind::Passthrough);
+        assert_eq!(classify(Dest::Document, Some("application/xhtml+xml"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some("TEXT/HTML"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some("  text/html ; charset=utf-8"), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some(""), None), Kind::Html);
+        assert_eq!(classify(Dest::Document, Some("text/html"), Some("attachment")), Kind::File);
+        assert_eq!(classify(Dest::Document, Some("image/png"), Some(" ATTACHMENT ;filename=x.png")), Kind::File);
+        assert_eq!(classify(Dest::Document, Some("text/html"), Some("inline; filename=x.html")), Kind::Html);
+        assert_eq!(classify(Dest::Image, Some("text/css"), None), Kind::Css);
     }
     #[test] fn large_window_brotli_is_refused() {
         // Not RFC 7932 brotli: its window (up to 1 GiB) could outgrow the bound.
