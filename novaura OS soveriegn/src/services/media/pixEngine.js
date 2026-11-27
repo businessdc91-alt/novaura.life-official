@@ -1206,6 +1206,9 @@ export async function generateInpaintCandidates({
   }
 
   // 3. OpenAI Multipart /v1/images/edits (with RGBA transparent-hole mask)
+  if (provider !== 'openai') {
+    throw new Error(`Unsupported Generative Fill provider "${provider}". Choose comfy, gemini, vertex, or openai.`);
+  }
   const key = await resolveProviderKey(provider, apiKey);
   if (!key) throw new Error('OpenAI API key required for Generative Fill.');
   const basePayload = await resolveImagePayload(baseImageUrl);

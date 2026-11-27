@@ -954,7 +954,7 @@ function binarizeMaskCanvas(ctx, width, height) {
  * Render an industry-standard 300 DPI Commercial Spot-UV / Holo Foil Mask
  * aligned pixel-for-pixel with `renderTcgCardToCanvas`.
  * Pure `#000000` = matte ink (no foil), Pure `#ffffff` = raised metallic foil / Spot-UV gloss.
- * Compatible with Cartamundi, MakePlayingCards (MPC), Shuffled Ink, and DIY toner-foil laminators.
+ * Standard 63×88mm (2.5"×3.5") 300 DPI 1-bit Spot-UV prepress specification (confirm bleed/safe-zone with your chosen print house).
  */
 export function renderTcgSpotUvFoilMask(
   canvas,

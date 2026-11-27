@@ -637,7 +637,7 @@ export default function AutonomousVentureWindow({ kernel = null, initialPrompt =
                 </h2>
                 <p className="text-xs text-slate-400 leading-relaxed mb-5">
                   Describe your vision on the left and click <strong className="text-cyan-300">LAUNCH AUTONOMOUS VENTURE</strong>.
-                  Sovereign will orchestrate Literature Forge, PixAI, 300 DPI Print House (with Cartamundi/MPC-grade Spot-UV foil masks &amp; 9-Up sheets), Music Studio Pro, Commerce Studio (5% net-profit split + Cash App/Card/Venmo), and Kinetic Promo Video — all persisted cleanly inside your local Sovereign OS vault.
+                  Sovereign will orchestrate Literature Forge, PixAI, 300 DPI Print House (with 3mm-bleed 1-bit Spot-UV foil masks &amp; 9-Up US Letter sheets), Music Studio Pro, Commerce Studio (5% net-profit split + Cash App/Card/Venmo), and Kinetic Promo Video — all persisted cleanly inside your local Sovereign OS vault.
                 </p>
                 <div className="grid grid-cols-3 gap-2.5 w-full text-left">
                   {[
@@ -830,7 +830,7 @@ export default function AutonomousVentureWindow({ kernel = null, initialPrompt =
                           Commercial 300 DPI Print Suite + Spot-UV Metallic Foil Registration
                         </div>
                         <div className="text-[11px] text-slate-400">
-                          Toggle between full-color 750×1050 print plates and pure #000000/#FFFFFF Cartamundi/MPC Spot-UV foil masks.
+                          Toggle between full-color 750×1050 print plates and pure 1-bit #000000/#FFFFFF 300 DPI Spot-UV foil masks.
                         </div>
                       </div>
                       <div className="flex items-center gap-2">

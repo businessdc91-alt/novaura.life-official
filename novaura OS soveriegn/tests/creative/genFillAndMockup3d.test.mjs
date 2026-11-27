@@ -208,3 +208,58 @@ test('8. muxWebmVideo encodes standards-compliant EBML WebM header, Tracks, fini
   assert.ok(ascii.includes('NovAura Sovereign WebM Muxer'), 'MuxingApp header must be present');
   assert.ok(bytes.byteLength > 140, 'Muxed WebM must contain Segment, Info, Tracks & Clusters');
 });
+
+test('9. Unknown Generative Fill provider fails closed (never falls through to OpenAI) & MAX_SIDE clamp refuses sheared buffers', async () => {
+  const { applyGenerativeFillLayer } = await import('../../src/creative/edits.js');
+  const { MAX_SIDE } = await import('../../src/creative/surface.js');
+  const prev = getSecurityPolicy();
+  updateSecurityPolicy({ airGappedAiOnly: false });
+  try {
+    await assert.rejects(
+      () => generateInpaintCandidates({
+        provider: 'unknown_bogus_provider',
+        baseImageUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        maskImageUrl: 'data:image/png;base64,iVBORw0KGgo=',
+        prompt: 'test',
+      }),
+      /Unsupported Generative Fill provider/i
+    );
+  } finally {
+    updateSecurityPolicy({ airGappedAiOnly: prev.airGappedAiOnly });
+  }
+
+  // Oversized width > MAX_SIDE must refuse cleanly instead of clamping width & shearing rows
+  const store = createStudioStore();
+  store.newDocument({ name: 'Shear Guard', width: 64, height: 64 });
+  const session = store.active();
+  const refused = applyGenerativeFillLayer(session, {
+    rgba: new Uint8ClampedArray(64 * 4),
+    width: MAX_SIDE + 20,
+    height: 4,
+    x: 0,
+    y: 0,
+  });
+  assert.equal(refused.ok, false, 'Oversized width > MAX_SIDE must be refused without row shear');
+});
+
+test('10. Offline creative prompt flags non-AI heuristic concept honestly & sculpted 3D tee builds multi-part garment', async () => {
+  const store = createStudioStore();
+  store.newDocument({ name: 'Honesty Check', width: 96, height: 96 });
+  const session = store.active();
+  session.doc.selection = createSelection(96, 96, rectSelectionData(96, 96, { x: 20, y: 20, w: 32, h: 32 }));
+  const { variations } = await runGenerativeFill({
+    session,
+    prompt: 'glowing cyan crystal',
+    provider: 'content_aware',
+    count: 1,
+  });
+  assert.equal(variations.length, 1);
+  assert.equal(variations[0].isHeuristicConcept, true);
+  assert.match(variations[0].label, /Offline Gradient Concept|Non-AI/i);
+
+  const dummyTex = new THREE.DataTexture(new Uint8Array([0, 220, 255, 255]), 1, 1);
+  dummyTex.needsUpdate = true;
+  const tee = buildMockupProductGroup({ modelId: 'apparel_tee', artTexture: dummyTex, bodyColor: '#111827' });
+  // Sculpted torso, inner lining, shoulder yoke, hem rib, 2 sleeve groups, curved collar, chest print = 8 parts
+  assert.ok(tee.children.length >= 7, `Expected sculpted multi-part tee (>=7 children), got ${tee.children.length}`);
+});

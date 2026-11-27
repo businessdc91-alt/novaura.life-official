@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Music2, Sparkles, Library, Disc3, Globe, Scissors, Cpu, Settings2, X, Activity } from 'lucide-react';
+import { Music2, Sparkles, Library, Disc3, Globe, Scissors, Cpu, Settings2, X, Activity, Layers } from 'lucide-react';
 import { listTracks, listAlbums, generateSong, getMusicSettings, setMusicSettings, pickMusicModel, warmMusicModel } from '../../services/music/musicStudio.js';
 import { DEFAULT_SPEC } from '../../services/music/musicCatalog.js';
 import { probeComfy, installedModels, MODEL_CATALOG, isModelInstalled } from '../../services/engines/comfyEngine.js';
@@ -9,6 +9,7 @@ import LibraryPanel from './music/LibraryPanel.jsx';
 import AlbumsPanel from './music/AlbumsPanel.jsx';
 import EditPanel from './music/EditPanel.jsx';
 import AnalyzeRevisePanel from './music/AnalyzeRevisePanel.jsx';
+import ArrangerPanel from './music/ArrangerPanel.jsx';
 import EngineSetup from './engines/EngineSetup.jsx';
 import { PlayerBar } from './music/shared.jsx';
 import ModelReasoningSubmenu from '../shared/ModelReasoningSubmenu.jsx';
@@ -16,6 +17,7 @@ import ModelReasoningSubmenu from '../shared/ModelReasoningSubmenu.jsx';
 const NAV = [
   ['create', 'Create', Sparkles],
   ['analyze', 'Analyze & Revise', Activity],
+  ['arranger', 'DAW & Stems', Layers],
   ['library', 'Library', Library],
   ['albums', 'Albums', Disc3],
   ['published', 'Published', Globe],
@@ -34,6 +36,7 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
   const [queue, setQueue] = useState([]);
   const [editTrack, setEditTrack] = useState(null);
   const [analyzeTrack, setAnalyzeTrack] = useState(null);
+  const [arrangerTrack, setArrangerTrack] = useState(null);
   const [engineReady, setEngineReady] = useState(false);
   const [musicReady, setMusicReady] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -42,6 +45,11 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
   const [textModels, setTextModels] = useState([]);
   const running = useRef(false);
   const pending = useRef([]);
+  const playerWrapRef = useRef(null);
+
+  const handleArrangerInitialConsumed = useCallback(() => {
+    setArrangerTrack(null);
+  }, []);
 
   const say = useCallback((text, tone = 'bad') => {
     setNotice({ text, tone });
@@ -79,9 +87,25 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
       }
     };
     window.addEventListener('novaura:app_context', onContext);
+    const onPausePlayer = () => {
+      const audioEl = playerWrapRef.current?.querySelector('audio');
+      if (audioEl && !audioEl.paused) {
+        audioEl.pause();
+      }
+    };
+    window.addEventListener('novaura:music_pause_player', onPausePlayer);
+
+    const wrap = playerWrapRef.current;
+    const onPlayerPlay = () => {
+      window.dispatchEvent(new CustomEvent('novaura:daw_pause'));
+    };
+    wrap?.addEventListener('play', onPlayerPlay, true);
+
     return () => {
       window.removeEventListener('novaura:music_updated', refresh);
       window.removeEventListener('novaura:app_context', onContext);
+      window.removeEventListener('novaura:music_pause_player', onPausePlayer);
+      wrap?.removeEventListener('play', onPlayerPlay, true);
     };
   }, [refresh, checkEngine]);
 
@@ -117,6 +141,7 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
   };
 
   const play = (track, list) => {
+    window.dispatchEvent(new CustomEvent('novaura:daw_pause'));
     setCurrent(track);
     setQueue(list || tracks);
   };
@@ -141,7 +166,7 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
             <div className="font-black tracking-tight">Music Studio</div>
           </div>
           {NAV.map(([id, label, Icon]) => (
-            <button key={id} onClick={() => setTab(id)} className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] ${tab === id ? 'bg-white/10 text-white' : 'text-white/55 hover:text-white hover:bg-white/5'}`}>
+            <button key={id} data-testid={`music-tab-${id}`} onClick={() => setTab(id)} className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] ${tab === id ? 'bg-white/10 text-white' : 'text-white/55 hover:text-white hover:bg-white/5'}`}>
               <Icon className="w-4 h-4" /> {label}
               {id === 'create' && jobs.length > 0 && <span className="ml-auto text-[10px] px-1.5 rounded-full bg-fuchsia-600">{jobs.length}</span>}
               {id === 'library' && tracks.length > 0 && <span className="ml-auto text-[10px] text-white/40">{tracks.length}</span>}
@@ -149,11 +174,20 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
           ))}
           <button onClick={openSettings} className="mt-auto flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] text-white/45 hover:text-white"><Settings2 className="w-4 h-4" /> Settings</button>
         </nav>
-        <main className="flex-1 min-w-0 min-h-0">
+        <main className="flex-1 min-w-0 min-h-0 flex flex-col">
           {tab === 'create' && <CreatePanel spec={spec} setSpec={setSpec} onCreate={create} jobs={jobs} engineReady={engineReady} goEngine={() => setTab('engine')} say={say} />}
-          {tab === 'analyze' && <AnalyzeRevisePanel initialTrack={analyzeTrack} tracks={tracks} musicReady={musicReady} say={say} onSaved={refresh} />}
-          {tab === 'library' && <LibraryPanel tracks={tracks} albums={albums} current={current} onPlay={play} say={say} onEdit={(t) => { setEditTrack(t); setTab('edit'); }} onAnalyze={(t) => { setAnalyzeTrack(t); setTab('analyze'); }} />}
-          {tab === 'published' && <LibraryPanel tracks={tracks} albums={albums} current={current} onPlay={play} say={say} onEdit={(t) => { setEditTrack(t); setTab('edit'); }} onAnalyze={(t) => { setAnalyzeTrack(t); setTab('analyze'); }} publishedOnly />}
+          {tab === 'analyze' && <AnalyzeRevisePanel initialTrack={analyzeTrack} tracks={tracks} musicReady={musicReady} say={say} onSaved={refresh} onSendToDaw={(t) => { setArrangerTrack(t); setTab('arranger'); }} />}
+          <div className={tab === 'arranger' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+            <ArrangerPanel
+              isActive={tab === 'arranger'}
+              tracks={tracks}
+              initialTrack={arrangerTrack}
+              onInitialConsumed={handleArrangerInitialConsumed}
+              onSavedTrack={refresh}
+            />
+          </div>
+          {tab === 'library' && <LibraryPanel tracks={tracks} albums={albums} current={current} onPlay={play} say={say} onEdit={(t) => { setEditTrack(t); setTab('edit'); }} onAnalyze={(t) => { setAnalyzeTrack(t); setTab('analyze'); }} onSendToDaw={(t) => { setArrangerTrack(t); setTab('arranger'); }} />}
+          {tab === 'published' && <LibraryPanel tracks={tracks} albums={albums} current={current} onPlay={play} say={say} onEdit={(t) => { setEditTrack(t); setTab('edit'); }} onAnalyze={(t) => { setAnalyzeTrack(t); setTab('analyze'); }} onSendToDaw={(t) => { setArrangerTrack(t); setTab('arranger'); }} publishedOnly />}
           {tab === 'albums' && <AlbumsPanel albums={albums} tracks={tracks} onPlay={play} say={say} />}
           {tab === 'edit' && <EditPanel initialTrack={editTrack} musicReady={musicReady} say={say} onSaved={refresh} />}
           {tab === 'engine' && (
@@ -165,7 +199,9 @@ export default function MusicStudioWindow({ props: windowProps } = {}) {
           )}
         </main>
       </div>
-      <PlayerBar track={current} queue={queue} onSelect={setCurrent} />
+      <div ref={playerWrapRef} className="shrink-0">
+        <PlayerBar track={current} queue={queue} onSelect={setCurrent} />
+      </div>
 
       {notice && <div className={`absolute bottom-20 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg text-[12px] shadow-2xl z-50 ${tones[notice.tone] || tones.bad}`}>{notice.text}</div>}
 

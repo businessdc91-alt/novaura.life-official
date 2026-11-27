@@ -288,10 +288,16 @@ const _objectInfo = new Map();
 
 export async function nodeInfo(nodeClass) {
   if (_objectInfo.has(nodeClass)) return _objectInfo.get(nodeClass);
-  const res = await fetch(`${COMFY_URL}/object_info/${encodeURIComponent(nodeClass)}`);
-  const data = res.ok ? await res.json() : {};
+  let res;
+  try {
+    res = await fetch(`${COMFY_URL}/object_info/${encodeURIComponent(nodeClass)}`);
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => ({}));
   const info = data[nodeClass] || null;
-  _objectInfo.set(nodeClass, info);
+  if (info) _objectInfo.set(nodeClass, info);
   return info;
 }
 

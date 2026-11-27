@@ -360,56 +360,156 @@ export function buildMockupProductGroup({
   } else if (modelId === 'apparel_tee') {
     const fabricMat = new THREE.MeshStandardMaterial({
       color: baseCol,
-      roughness: 0.86,
-      metalness: 0.04,
+      roughness: 0.88,
+      metalness: 0.03,
+    });
+    const innerDarkMat = new THREE.MeshStandardMaterial({
+      color: 0x090d16,
+      roughness: 0.95,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
     });
 
-    // Sculpted heavyweight tailored torso (broad shoulders tapering smoothly to hem)
-    const torsoGeo = new THREE.CylinderGeometry(1.18, 1.12, 3.05, 40, 12);
-    torsoGeo.scale(1.0, 1.0, 0.46);
+    // Sculpted tailored heavyweight crewneck torso: contoured chest, natural shoulder slope,
+    // gentle waist drape, bottom hem flare, and scooped front neckline notch.
+    const torsoGeo = new THREE.CylinderGeometry(1.0, 1.0, 3.05, 56, 28, true);
+    const tPos = torsoGeo.attributes.position;
+    for (let i = 0; i < tPos.count; i++) {
+      const x = tPos.getX(i);
+      const y = tPos.getY(i);
+      const z = tPos.getZ(i);
+      const ang = Math.atan2(z, x); // 0=+X, pi/2=+Z (front), -pi/2=-Z (back)
+      const ny = (y + 1.525) / 3.05; // 0 = hem, 1 = shoulder top
+
+      // Width profile: subtle hem ease -> slight waist taper -> broad chest/shoulders -> shoulder yoke taper
+      const widthProfile = ny > 0.84
+        ? 1.19 - Math.pow((ny - 0.84) / 0.16, 1.8) * 0.42
+        : 1.13 + Math.sin(ny * Math.PI * 0.9) * 0.08 + (ny < 0.12 ? (0.12 - ny) * 0.18 : 0);
+
+      // Depth profile: fuller chest in front (+Z), flatter back (-Z), tapered toward top/hem
+      const isFront = Math.sin(ang) > 0;
+      const chestContour = isFront ? Math.exp(-Math.pow((ny - 0.68) / 0.24, 2)) * 0.14 : -0.02;
+      const depthProfile = (0.43 + chestContour) * (ny > 0.86 ? 1 - ((ny - 0.86) / 0.14) * 0.28 : 1);
+
+      // Soft vertical cloth drape ripples along lower torso
+      const drape = (1 - ny) * Math.sin(ang * 5.0 + ny * 2.0) * 0.018;
+
+      // Natural shoulder slope down toward sleeves and front crew-neck scoop
+      let nextY = y;
+      if (ny > 0.82) {
+        const edgeFactor = Math.abs(Math.cos(ang)); // 1 at left/right shoulders, 0 at center neck
+        nextY -= ((ny - 0.82) / 0.18) * edgeFactor * 0.14;
+      }
+      if (ny > 0.88 && isFront) {
+        const centerFront = Math.max(0, Math.sin(ang));
+        nextY -= Math.pow(centerFront, 3) * ((ny - 0.88) / 0.12) * 0.22;
+      }
+
+      tPos.setXYZ(
+        i,
+        Math.cos(ang) * (widthProfile + drape),
+        nextY,
+        Math.sin(ang) * (depthProfile + drape * 0.45)
+      );
+    }
+    torsoGeo.computeVertexNormals();
     const torso = new THREE.Mesh(torsoGeo, fabricMat);
     torso.position.set(0, -0.18, 0);
     group.add(torso);
 
-    // Rounded shoulder caps bridging torso seamlessly into downward-angled sleeves
-    const shoulderGeo = new THREE.SphereGeometry(0.46, 24, 18);
-    shoulderGeo.scale(1.05, 0.85, 0.72);
-    const leftShoulder = new THREE.Mesh(shoulderGeo, fabricMat);
-    leftShoulder.position.set(-1.12, 1.02, 0);
-    const rightShoulder = new THREE.Mesh(shoulderGeo, fabricMat);
-    rightShoulder.position.set(1.12, 1.02, 0);
-    group.add(leftShoulder, rightShoulder);
+    // Inner torso shadow lining so neck opening & bottom hem have realistic garment depth
+    const innerTorso = new THREE.Mesh(torsoGeo.clone(), innerDarkMat);
+    innerTorso.scale.set(0.96, 0.99, 0.94);
+    innerTorso.position.set(0, -0.19, 0);
+    group.add(innerTorso);
 
-    // Downward-draped short sleeves
-    const sleeveGeo = new THREE.CylinderGeometry(0.44, 0.37, 1.15, 24);
-    sleeveGeo.scale(1, 1, 0.72);
-    const leftSleeve = new THREE.Mesh(sleeveGeo, fabricMat);
-    leftSleeve.position.set(-1.46, 0.68, 0);
-    leftSleeve.rotation.z = -0.58;
-    const rightSleeve = new THREE.Mesh(sleeveGeo, fabricMat);
-    rightSleeve.position.set(1.46, 0.68, 0);
-    rightSleeve.rotation.z = 0.58;
-    group.add(leftSleeve, rightSleeve);
+    // Contoured shoulder yoke cap closing the top seam cleanly around the collar
+    const yokeGeo = new THREE.CylinderGeometry(0.42, 1.14, 0.34, 48, 8, true);
+    yokeGeo.scale(1.0, 1.0, 0.42);
+    const yoke = new THREE.Mesh(yokeGeo, fabricMat);
+    yoke.position.set(0, 1.18, -0.01);
+    group.add(yoke);
 
-    // Ribbed crew-neck collar ring
-    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.45, 0.09, 14, 32), fabricMat);
-    collar.rotation.x = Math.PI / 2;
-    collar.scale.set(1.15, 0.8, 1);
-    collar.position.set(0, 1.38, 0.02);
+    // Double-needle stitched bottom hem rib band
+    const hemGeo = new THREE.TorusGeometry(1.14, 0.036, 12, 48);
+    hemGeo.rotateX(Math.PI / 2);
+    hemGeo.scale(1.0, 1.0, 0.41);
+    const hem = new THREE.Mesh(hemGeo, fabricMat);
+    hem.position.set(0, -1.70, 0);
+    group.add(hem);
+
+    // Tailored sculpted sleeves with natural upper-arm curve, tapered cuff, and dark cuff interior
+    const buildTailoredSleeve = (side) => {
+      const sleeveGroup = new THREE.Group();
+      const sGeo = new THREE.CylinderGeometry(0.46, 0.35, 1.24, 32, 12, true);
+      const sPos = sGeo.attributes.position;
+      for (let i = 0; i < sPos.count; i++) {
+        const sx = sPos.getX(i);
+        const sy = sPos.getY(i);
+        const sz = sPos.getZ(i);
+        const t = (sy + 0.62) / 1.24; // 0 = cuff, 1 = shoulder cap
+        const bell = 1.0 + Math.sin(t * Math.PI) * 0.08;
+        sPos.setXYZ(i, sx * bell, sy, sz * 0.72 * bell);
+      }
+      sGeo.computeVertexNormals();
+      const outer = new THREE.Mesh(sGeo, fabricMat);
+      const inner = new THREE.Mesh(sGeo.clone(), innerDarkMat);
+      inner.scale.set(0.93, 0.99, 0.92);
+
+      // Stitched sleeve cuff ring
+      const cuffRing = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.025, 10, 28), fabricMat);
+      cuffRing.rotation.x = Math.PI / 2;
+      cuffRing.scale.set(1.0, 0.72, 1.0);
+      cuffRing.position.set(0, -0.62, 0);
+
+      // Smooth shoulder deltoid cap blending sleeve into torso
+      const capGeo = new THREE.SphereGeometry(0.46, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.55);
+      capGeo.scale(1.0, 0.78, 0.72);
+      const cap = new THREE.Mesh(capGeo, fabricMat);
+      cap.position.set(0, 0.52, 0);
+
+      sleeveGroup.add(outer, inner, cuffRing, cap);
+      sleeveGroup.position.set(side * 1.44, 0.69, -0.01);
+      sleeveGroup.rotation.z = side * 0.54;
+      return sleeveGroup;
+    };
+    group.add(buildTailoredSleeve(-1), buildTailoredSleeve(1));
+
+    // Ribbed crewneck collar band dipped slightly in front
+    const collarGeo = new THREE.TorusGeometry(0.44, 0.075, 16, 40);
+    collarGeo.rotateX(Math.PI / 2);
+    collarGeo.scale(1.06, 1.0, 0.78);
+    const cPos = collarGeo.attributes.position;
+    for (let i = 0; i < cPos.count; i++) {
+      const cz = cPos.getZ(i);
+      if (cz > 0) cPos.setY(i, cPos.getY(i) - cz * 0.24);
+    }
+    collarGeo.computeVertexNormals();
+    const collar = new THREE.Mesh(collarGeo, fabricMat);
+    collar.position.set(0, 1.34, 0.01);
     group.add(collar);
 
-    // Curved front chest DTG artwork print wrapped cleanly onto torso front arc
-    const printGeo = new THREE.CylinderGeometry(1.195, 1.165, 1.72, 28, 1, true, -0.58, 1.16);
-    printGeo.scale(1.0, 1.0, 0.48);
+    // Curved front chest DTG artwork print contoured to the sculpted chest profile
+    const printGeo = new THREE.CylinderGeometry(1.175, 1.155, 1.66, 36, 14, true, -0.56, 1.12);
+    const pPos = printGeo.attributes.position;
+    for (let i = 0; i < pPos.count; i++) {
+      const px = pPos.getX(i);
+      const py = pPos.getY(i);
+      const pz = pPos.getZ(i);
+      const ny = (py + 0.83) / 1.66;
+      const chestLift = Math.exp(-Math.pow((ny - 0.62) / 0.34, 2)) * 0.095;
+      pPos.setXYZ(i, px, py, pz * 0.48 + chestLift);
+    }
+    printGeo.computeVertexNormals();
     const printMat = new THREE.MeshStandardMaterial({
       map: artTexture,
-      roughness: 0.74,
-      metalness: 0.05,
+      roughness: 0.76,
+      metalness: 0.04,
       polygonOffset: true,
       polygonOffsetFactor: -1,
     });
     const printMesh = new THREE.Mesh(printGeo, printMat);
-    printMesh.position.set(0, 0.18, 0.015);
+    printMesh.position.set(0, 0.14, 0.025);
     group.add(printMesh);
   } else if (modelId === 'ceramic_mug') {
     const glazeMat = new THREE.MeshPhysicalMaterial({

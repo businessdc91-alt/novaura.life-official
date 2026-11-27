@@ -213,6 +213,16 @@ export default function GenerativeFillBar({ store, openRequestId = 0 }) {
         </div>
       )}
 
+      {/* Honest Offline Heuristic Disclosure */}
+      {provider === 'content_aware' && prompt.trim() && !/\b(remove|erase|heal|clean|delete|patch|clear|blemish|seam|smooth|background)\b/i.test(prompt) && (
+        <div
+          data-testid="genfill-offline-notice"
+          className="text-[10.5px] text-amber-200/90 bg-amber-950/50 border border-amber-600/40 rounded-lg px-2.5 py-1"
+        >
+          Offline mode renders lighting-matched gradient concepts (no neural diffusion model). Open settings to select ComfyUI, Gemini, Vertex, or OpenAI for neural generation.
+        </div>
+      )}
+
       {/* Progress / Error Feedback */}
       {progressMsg && (
         <div className="text-[11px] text-cyan-300 font-mono">{progressMsg}</div>

@@ -441,3 +441,38 @@ test('10. The 1-bit snap keeps clear foil and clear matte, and splits edges at t
     0, 0, 0, 255,
   ]);
 });
+
+test('11. Brand rename cascades cleanly to Lore Bible documents & memories without leaving stale slugs, and broker scope omits memories', async () => {
+  const db = createInMemoryDb();
+  const initial = await runAutonomousVenturePipeline({
+    prompt: 'Launch a collector card brand called "Obsidian Echo" with 2 cards.',
+    itemCount: 2,
+    audioEngine: 'dsp_synth',
+    recordWebm: false,
+    dbInstance: db,
+  });
+  const oldSlug = initial.blueprint.slug;
+  assert.deepEqual(await ids(db.documents), [`doc_lore_${oldSlug}`]);
+  assert.equal((await db.memories.toArray()).length, 1);
+
+  const renamed = await cascadeVentureBlueprintEdit(
+    initial,
+    { brandName: 'Aether Bastion', tagline: 'Forged in Starlight' },
+    { dbInstance: db }
+  );
+  const newSlug = renamed.blueprint.slug;
+  assert.deepEqual(await ids(db.documents), [`doc_lore_${newSlug}`], 'Old lore doc deleted and replaced by renamed lore doc');
+  const docs = await db.documents.toArray();
+  assert.ok(docs[0].name.includes('Aether Bastion'));
+  assert.ok(docs[0].content.includes('Aether Bastion'));
+  assert.ok(!docs[0].content.includes('Obsidian Echo'), 'Old brand name replaced inside cascaded lore bible');
+
+  const mems = await db.memories.toArray();
+  assert.equal(mems.length, 1, 'Memory record updated in place without duplicating');
+  assert.ok(mems[0].title.includes('Aether Bastion'));
+  assert.ok(mems[0].content.includes('Aether Bastion'));
+
+  const { APP_CAPABILITY_PROFILES } = await import('../../src/kernel/InterAppSecurityBroker.js');
+  assert.ok(!APP_CAPABILITY_PROFILES.venture_studio.dataScope.includes('memories'), 'venture_studio least-privilege scope omits broad memories');
+  assert.ok(!APP_CAPABILITY_PROFILES.venture_studio.allowedPublish.includes('rag:*'), 'venture_studio omits broad rag:* publish scope');
+});

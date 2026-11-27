@@ -205,7 +205,13 @@ pub fn engine_comfy_start(install_dir: String, extra: Option<Vec<String>>) -> Re
             args.push(flag);
         }
     }
-    let log = fs::File::create(dir.join("comfyui.log")).map_err(|e| e.to_string())?;
+    let log_path = dir.join("comfyui.log");
+    let prev_log_path = dir.join("comfyui.prev.log");
+    if log_path.exists() {
+        let _ = fs::remove_file(&prev_log_path);
+        let _ = fs::rename(&log_path, &prev_log_path);
+    }
+    let log = fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&python);
     cmd.args(&args)

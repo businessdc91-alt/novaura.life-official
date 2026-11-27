@@ -28,8 +28,13 @@ export function fade(audio, inSec = 0, outSec = 0) {
     channels: audio.channels.map(src => {
       const ch = src.slice();
       const n = ch.length;
-      const fi = Math.min(n, Math.floor(inSec * sr));
-      const fo = Math.min(n, Math.floor(outSec * sr));
+      let fi = Math.min(n, Math.max(0, Math.floor(inSec * sr)));
+      let fo = Math.min(n, Math.max(0, Math.floor(outSec * sr)));
+      if (fi + fo > n && fi + fo > 0) {
+        const scale = n / (fi + fo);
+        fi = Math.floor(fi * scale);
+        fo = Math.floor(fo * scale);
+      }
       for (let i = 0; i < fi; i++) ch[i] *= i / fi;
       for (let i = 0; i < fo; i++) ch[n - 1 - i] *= i / fo;
       return ch;
@@ -40,10 +45,21 @@ export function fade(audio, inSec = 0, outSec = 0) {
 /** Scale so the loudest sample hits `peak` (0..1). */
 export function normalize(audio, peak = 0.95) {
   let max = 0;
-  for (const ch of audio.channels) for (let i = 0; i < ch.length; i++) max = Math.max(max, Math.abs(ch[i]));
+  for (const ch of audio.channels) {
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i];
+      if (Number.isFinite(v)) {
+        const av = Math.abs(v);
+        if (av > max) max = av;
+      }
+    }
+  }
   if (max === 0) return audio;
   const g = peak / max;
-  return { sampleRate: audio.sampleRate, channels: audio.channels.map(ch => ch.map(v => v * g)) };
+  return {
+    sampleRate: audio.sampleRate,
+    channels: audio.channels.map(ch => ch.map(v => (Number.isFinite(v) ? v * g : 0))),
+  };
 }
 
 /**
@@ -112,13 +128,22 @@ export function makeSeamlessLoop(audio, { bpm = 0, beatsPerBar = 4, crossfadeSec
 
 /** Peak values for drawing a waveform with `buckets` bars. */
 export function waveformPeaks(audio, buckets = 600) {
-  const ch = audio.channels[0];
-  const size = Math.max(1, Math.floor(ch.length / buckets));
-  const peaks = new Float32Array(buckets);
-  for (let b = 0; b < buckets; b++) {
+  const ch = audio?.channels?.[0];
+  const count = Math.max(1, Math.floor(Number(buckets) || 600));
+  const peaks = new Float32Array(count);
+  if (!ch || !ch.length) return peaks;
+  const len = ch.length;
+  for (let b = 0; b < count; b++) {
+    const start = Math.floor((b * len) / count);
+    const end = Math.max(start + 1, Math.floor(((b + 1) * len) / count));
     let m = 0;
-    const start = b * size;
-    for (let i = start; i < start + size && i < ch.length; i++) m = Math.max(m, Math.abs(ch[i]));
+    for (let i = start; i < end && i < len; i++) {
+      const v = ch[i];
+      if (Number.isFinite(v)) {
+        const av = Math.abs(v);
+        if (av > m) m = av;
+      }
+    }
     peaks[b] = m;
   }
   return peaks;
@@ -128,7 +153,7 @@ export function waveformPeaks(audio, buckets = 600) {
 export function encodeWav(audio) {
   const { sampleRate, channels } = audio;
   const numCh = channels.length;
-  const len = channels[0].length;
+  const len = Math.min(...channels.map(ch => ch.length));
   const dataBytes = len * numCh * 2;
   const buf = new ArrayBuffer(44 + dataBytes);
   const v = new DataView(buf);
@@ -140,7 +165,8 @@ export function encodeWav(audio) {
   let o = 44;
   for (let i = 0; i < len; i++) {
     for (let c = 0; c < numCh; c++) {
-      const s = Math.max(-1, Math.min(1, channels[c][i]));
+      const raw = channels[c][i];
+      const s = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
       v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
       o += 2;
     }
@@ -340,7 +366,18 @@ export function applyDspMastering(
     fadeOutSec = 0.4,
   } = {}
 ) {
-  let work = { sampleRate: audio.sampleRate, channels: audio.channels.map(c => c.slice()) };
+  const minLen = Math.min(...audio.channels.map(c => c.length));
+  let work = {
+    sampleRate: audio.sampleRate,
+    channels: audio.channels.map(c => {
+      const out = new Float32Array(minLen);
+      for (let i = 0; i < minLen; i++) {
+        const v = c[i];
+        out[i] = Number.isFinite(v) ? v : 0;
+      }
+      return out;
+    }),
+  };
   const sr = work.sampleRate;
 
   // 1. Optional Dead-Air Trim
@@ -417,19 +454,46 @@ export function applyDspMastering(
     }
   }
 
-  // 5. Soft Brickwall Limiter + Peak Normalization + Clean Fades
+  // 5. Explicit Clean Fades (applied before normalization so fades preserve headroom & dynamics)
+  const fi = Math.max(0, Number(fadeInSec) || 0);
+  const fo = Math.max(0, Number(fadeOutSec) || 0);
+  if (fi > 0 || fo > 0) work = fade(work, fi, fo);
+
+  // 6. Capped Peak Normalization (ignore near-silence < 1e-4, cap makeup gain at +18 dB)
+  //    + Soft Brickwall Limiter
   const peakTarget = Math.max(0.5, Math.min(0.99, Number(targetPeak) || 0.94));
-  work = normalize(work, peakTarget);
+  const MAX_MAKEUP_GAIN = Math.pow(10, 18 / 20); // +18 dB (~7.943x)
+  const SILENCE_FLOOR = 1e-4;
+  let maxPeak = 0;
   for (const ch of work.channels) {
     for (let i = 0; i < ch.length; i++) {
-      if (Math.abs(ch[i]) > peakTarget) {
-        ch[i] = Math.tanh(ch[i] / peakTarget) * peakTarget;
+      const v = ch[i];
+      if (Number.isFinite(v)) {
+        const av = Math.abs(v);
+        if (av > maxPeak) maxPeak = av;
+      }
+    }
+  }
+  if (maxPeak >= SILENCE_FLOOR) {
+    const gain = Math.min(MAX_MAKEUP_GAIN, peakTarget / maxPeak);
+    if (Math.abs(gain - 1.0) > 1e-6) {
+      for (const ch of work.channels) {
+        for (let i = 0; i < ch.length; i++) {
+          ch[i] *= gain;
+        }
+      }
+    }
+  }
+  for (const ch of work.channels) {
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i];
+      if (!Number.isFinite(v)) {
+        ch[i] = 0;
+      } else if (Math.abs(v) > peakTarget) {
+        ch[i] = Math.tanh(v / peakTarget) * peakTarget;
       }
     }
   }
 
-  const fi = Math.max(0, Number(fadeInSec) || 0);
-  const fo = Math.max(0, Number(fadeOutSec) || 0);
-  if (fi > 0 || fo > 0) work = fade(work, fi, fo);
   return work;
 }

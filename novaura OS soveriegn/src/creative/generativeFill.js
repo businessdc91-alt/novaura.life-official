@@ -19,7 +19,7 @@ import { applyGenerativeFillLayer } from './edits.js';
 import { generateInpaintCandidates } from '../services/media/pixEngine.js';
 
 export const GENERATIVE_FILL_PROVIDERS = [
-  { id: 'content_aware', label: 'Content-Aware / Offline Heal (Instant)', local: true },
+  { id: 'content_aware', label: 'Offline Heal / Gradient Concept (No Neural AI)', local: true },
   { id: 'comfy', label: 'Local ComfyUI Inpaint (GPU)', local: true },
   { id: 'gemini', label: 'Gemini Multimodal Inpaint (BYOK)', local: false },
   { id: 'vertex', label: 'Vertex AI Inpaint (BYOK)', local: false },
@@ -387,9 +387,11 @@ export async function runGenerativeFill({
         c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(filledRgba), box.w, box.h), 0, 0);
         previewUrl = c.toDataURL('image/png');
       }
+      const isConceptTint = Boolean(parsePromptTint(prompt));
       variations.push({
         id: `genfill_ca_${Date.now()}_${i}`,
-        label: prompt.trim() ? `Offline Concept #${i + 1}` : `Content-Aware Heal #${i + 1}`,
+        label: isConceptTint ? `Offline Gradient Concept #${i + 1} (Non-AI)` : `Content-Aware Heal #${i + 1}`,
+        isHeuristicConcept: isConceptTint,
         provider: 'content_aware',
         rgba: filledRgba,
         previewUrl,

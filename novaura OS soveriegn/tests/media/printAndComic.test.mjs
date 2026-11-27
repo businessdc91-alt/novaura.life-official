@@ -35,10 +35,10 @@ test('qrEncoder produces valid ISO 18004 QR matrices with intact finder patterns
   // Mandatory dark module at (n-8, 8)
   assert.equal(shortQr.modules[n - 8][8], 1);
 
-  // Long payload gracefully caps at Version 6 without throwing
-  const longQr = encodeQrMatrix('https://novaura.life/storefront/merchandise/' + 'a'.repeat(120));
-  assert.equal(longQr.version, 6);
-  assert.equal(longQr.size, 41);
+  // Long payload gracefully caps at Version 9 (180-byte capacity) without throwing
+  const longQr = encodeQrMatrix('https://novaura.life/storefront/merchandise/' + 'a'.repeat(160));
+  assert.equal(longQr.version, 9);
+  assert.equal(longQr.size, 53);
 
   const svgUri = qrMatrixToSvgDataUrl('https://novaura.life');
   assert.ok(svgUri.startsWith('data:image/svg+xml;charset=utf-8,'));

@@ -910,8 +910,14 @@ export function applyGenerativeFillLayer(
 ) {
   if (!rgba || !width || !height) return refuse('No generated fill pixels provided.');
   const { doc } = s;
-  const w = Math.min(MAX_SIDE, Math.max(1, Math.round(width)));
-  const h = Math.min(MAX_SIDE, Math.max(1, Math.round(height)));
+  const w = Math.round(width);
+  const h = Math.round(height);
+  if (w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE) {
+    return refuse(`Generative Fill dimensions ${w}×${h} px must be within 1–${MAX_SIDE} px.`);
+  }
+  if (rgba.length < w * h * 4) {
+    return refuse(`Generative Fill pixel buffer length (${rgba.length}) is smaller than ${w}×${h}×4.`);
+  }
   const surface = surfaceFromPixels({ width: w, height: h, data: rgba.slice(0, w * h * 4) });
 
   let maskSurface = null;

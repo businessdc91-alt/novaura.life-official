@@ -738,7 +738,7 @@ async function executePrintManufacturingStage({ blueprint, artworkMap, db, onDet
   };
 }
 
-async function makeCompactStorefrontThumb(dataUrl, maxW = 300, maxH = 420) {
+async function makeCompactStorefrontThumb(dataUrl, maxW = 440, maxH = 300) {
   if (!dataUrl || typeof document === 'undefined' || typeof Image === 'undefined') return dataUrl || '';
   if (!dataUrl.startsWith('data:image/')) return dataUrl;
   try {
@@ -752,10 +752,27 @@ async function makeCompactStorefrontThumb(dataUrl, maxW = 300, maxH = 420) {
     c.width = maxW;
     c.height = maxH;
     const ctx = c.getContext('2d');
-    ctx.fillStyle = '#020617';
+    // Render a balanced landscape studio showcase frame with the full card centered (no top-crop!)
+    const grad = ctx.createRadialGradient(maxW * 0.5, maxH * 0.45, 10, maxW * 0.5, maxH * 0.5, maxW * 0.65);
+    grad.addColorStop(0, '#1e293b');
+    grad.addColorStop(1, '#020617');
+    ctx.fillStyle = grad;
     ctx.fillRect(0, 0, maxW, maxH);
-    ctx.drawImage(img, 0, 0, maxW, maxH);
-    return c.toDataURL('image/jpeg', 0.8);
+    const pad = 16;
+    const availW = maxW - pad * 2;
+    const availH = maxH - pad * 2;
+    const scale = Math.min(availW / Math.max(1, img.width), availH / Math.max(1, img.height));
+    const drawW = Math.round(img.width * scale);
+    const drawH = Math.round(img.height * scale);
+    const dx = Math.round((maxW - drawW) / 2);
+    const dy = Math.round((maxH - drawH) / 2);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.65)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 6;
+    ctx.drawImage(img, dx, dy, drawW, drawH);
+    ctx.restore();
+    return c.toDataURL('image/jpeg', 0.82);
   } catch {
     return dataUrl;
   }
@@ -815,7 +832,7 @@ async function executeCommerceStorefrontStage({ blueprint, printAssets, artworkM
     const item = blueprint.items[i];
     const rendered = printAssets?.renderedCards?.find(c => c.itemId === item.id);
     const rawThumb = rendered?.colorDataUrl || artworkMap?.[item.id]?.dataUrl || '';
-    const thumb = await makeCompactStorefrontThumb(rawThumb, 300, 420);
+    const thumb = await makeCompactStorefrontThumb(rawThumb, 440, 300);
     const prodRecord = {
       id: `prod_${blueprint.slug}_${i + 1}`,
       storeId,
@@ -1235,6 +1252,8 @@ export async function runAutonomousVenturePipeline({
 // slug, so a rename writes a new set.
 function ventureRecordIds(state) {
   return {
+    documents: [state?.loreDocId],
+    memories: [state?.ragMemoryId],
     card_decks: [state?.printAssets?.deckId],
     commerce_stores: [state?.commerceAssets?.storeId],
     commerce_domains: [state?.commerceAssets?.domainRecord?.id],
@@ -1296,11 +1315,22 @@ export async function cascadeVentureBlueprintEdit(
     };
   });
 
+  const replaceLiteral = (text, fromStr, toStr) => {
+    if (!fromStr || fromStr === toStr) return String(text || '');
+    return String(text || '').split(fromStr).join(toStr);
+  };
+  let nextLoreMarkdown = replaceLiteral(prev.loreMarkdown || '', prev.brandName, brandName);
+  nextLoreMarkdown = replaceLiteral(nextLoreMarkdown, prev.slug, slug);
+  if (prev.tagline && tagline && prev.tagline !== tagline) {
+    nextLoreMarkdown = replaceLiteral(nextLoreMarkdown, prev.tagline, tagline);
+  }
+
   const nextBlueprint = {
     ...prev,
     brandName,
     slug,
     tagline,
+    loreMarkdown: nextLoreMarkdown,
     heroTitle: brandName,
     heroSubtitle: `${tagline} — Direct from creator to collector.`,
     accentColor,
@@ -1332,6 +1362,45 @@ export async function cascadeVentureBlueprintEdit(
     auditLog: [...(ventureState.auditLog || [])],
     updatedAt: new Date().toISOString(),
   };
+
+  // Cascade 0: Sync Lore Bible document & RAG memory on rename / tagline / item edits
+  const nextLoreDocId = `doc_lore_${nextBlueprint.slug}`;
+  if (db?.documents && typeof db.documents.put === 'function') {
+    await db.documents.put({
+      id: nextLoreDocId,
+      name: `${nextBlueprint.brandName} — Brand & World Bible.md`,
+      type: 'markdown',
+      path: `/ventures/${nextBlueprint.slug}/lore_bible.md`,
+      content: nextBlueprint.loreMarkdown,
+      updatedAt: nextState.updatedAt,
+    });
+  }
+  nextState.loreDocId = nextLoreDocId;
+
+  if (db?.memories) {
+    try {
+      const memPayload = {
+        category: 'lore',
+        title: `Venture Brand Bible: ${nextBlueprint.brandName}`,
+        content: `${nextBlueprint.brandName} (${nextBlueprint.tagline}) — ${nextBlueprint.items.length} serialized drops on ${nextBlueprint.primaryRail} rail.`,
+        importance: 9,
+        keywords: ['venture', nextBlueprint.slug, String(nextBlueprint.element || 'cyber').toLowerCase()],
+        lastAccessed: nextState.updatedAt,
+        updatedAt: nextState.updatedAt,
+      };
+      if (ventureState.ragMemoryId && typeof db.memories.put === 'function') {
+        const numericId = Number(ventureState.ragMemoryId);
+        const existingId = Number.isFinite(numericId) && String(numericId) === String(ventureState.ragMemoryId)
+          ? numericId
+          : ventureState.ragMemoryId;
+        await db.memories.put({ id: existingId, ...memPayload });
+        nextState.ragMemoryId = String(existingId);
+      } else if (typeof db.memories.add === 'function') {
+        const newMemId = await db.memories.add(memPayload);
+        nextState.ragMemoryId = String(newMemId);
+      }
+    } catch {}
+  }
 
   // Cascade 1: Re-render 300 DPI Print House + Foil Masks + Business Card QR + Deck
   const printStart = Date.now();

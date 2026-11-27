@@ -5,7 +5,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Mic, Square, Upload, Sparkles, Sliders, Download, Save, Activity,
-  Wand2, CheckCircle2, AlertTriangle, Loader2, Volume2, ArrowLeftRight
+  Wand2, CheckCircle2, AlertTriangle, Loader2, Volume2, ArrowLeftRight, Layers
 } from 'lucide-react';
 import { REVISION_GOALS } from '../../../services/music/songAnalyzer.js';
 import {
@@ -17,7 +17,7 @@ import {
 import { GENRES } from '../../../services/music/musicCatalog.js';
 import { fmtTime } from './shared.jsx';
 
-export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], musicReady = false, say, onSaved }) {
+export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], musicReady = false, say, onSaved, onSendToDaw }) {
   // Input audio state
   const [sourceBlob, setSourceBlob] = useState(null);
   const [sourceUrl, setSourceUrl] = useState('');
@@ -41,6 +41,10 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
   const metroTimerRef = useRef(null);
   const audioCtxRef = useRef(null);
   const fileInputRef = useRef(null);
+  const mountedRef = useRef(true);
+  const startingRecRef = useRef(false);
+  const sourceUrlRef = useRef('');
+  const revisedUrlRef = useRef('');
 
   // Analysis & AI Producer Plan
   const [analyzing, setAnalyzing] = useState(false);
@@ -66,24 +70,28 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
   const [reviseStatus, setReviseStatus] = useState('');
   const [revisedResult, setRevisedResult] = useState(null);
   const [revisedUrl, setRevisedUrl] = useState('');
+  const [savingRevised, setSavingRevised] = useState(false);
+  const [savedRevisedTrack, setSavedRevisedTrack] = useState(null);
   const [abMode, setAbMode] = useState('revised'); // 'original' | 'revised'
 
   const loadSourceBlob = (blob, title, extra = {}) => {
     setSourceBlob(blob);
-    setSourceUrl(prev => {
-      if (prev) URL.revokeObjectURL(prev);
-      return URL.createObjectURL(blob);
-    });
+    const nextSourceUrl = URL.createObjectURL(blob);
+    if (sourceUrlRef.current) URL.revokeObjectURL(sourceUrlRef.current);
+    sourceUrlRef.current = nextSourceUrl;
+    setSourceUrl(nextSourceUrl);
     setTrackTitle(title || 'My Track');
     if (extra.genre) setGenre(extra.genre);
     if (extra.lyrics !== undefined) setLyrics(extra.lyrics);
     setAnalysis(null);
     setPlan(null);
     setRevisedResult(null);
-    setRevisedUrl(prev => {
-      if (prev) URL.revokeObjectURL(prev);
-      return '';
-    });
+    setSavedRevisedTrack(null);
+    if (revisedUrlRef.current) {
+      URL.revokeObjectURL(revisedUrlRef.current);
+      revisedUrlRef.current = '';
+    }
+    setRevisedUrl('');
   };
 
   // Load track if navigated here via "Analyze & Revise" from Library
@@ -100,60 +108,109 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
     return () => { cancelled = true; };
   }, [initialTrack]);
 
-  // Cleanup recorder timers & URLs on unmount
+  // Cleanup recorder timers, MediaRecorder, stream, AudioContext & Object URLs on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       clearInterval(recTimerRef.current);
       clearInterval(metroTimerRef.current);
       cancelAnimationFrame(meterRafRef.current);
+      if (mediaRecRef.current) {
+        mediaRecRef.current.ondataavailable = null;
+        mediaRecRef.current.onstop = null;
+        mediaRecRef.current.onerror = null;
+        if (mediaRecRef.current.state !== 'inactive') {
+          try { mediaRecRef.current.stop(); } catch { /* ignore */ }
+        }
+        mediaRecRef.current = null;
+      }
       recStreamRef.current?.getTracks().forEach(t => t.stop());
+      recStreamRef.current = null;
       audioCtxRef.current?.close?.().catch(() => {});
+      audioCtxRef.current = null;
+      if (sourceUrlRef.current) {
+        URL.revokeObjectURL(sourceUrlRef.current);
+        sourceUrlRef.current = '';
+      }
+      if (revisedUrlRef.current) {
+        URL.revokeObjectURL(revisedUrlRef.current);
+        revisedUrlRef.current = '';
+      }
     };
   }, []);
 
+  const stopRecording = () => {
+    clearInterval(recTimerRef.current);
+    clearInterval(metroTimerRef.current);
+    cancelAnimationFrame(meterRafRef.current);
+    if (mountedRef.current) {
+      setMicLevel(0);
+      setIsRecording(false);
+    }
+    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+      try { mediaRecRef.current.stop(); } catch { /* ignore */ }
+    }
+    recStreamRef.current?.getTracks().forEach(t => t.stop());
+    recStreamRef.current = null;
+    audioCtxRef.current?.close?.().catch(() => {});
+    audioCtxRef.current = null;
+  };
+
   const startRecording = async () => {
+    if (startingRecRef.current || isRecording) return;
+    startingRecRef.current = true;
     try {
-      if (!navigator.mediaDevices?.getUserMedia) {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
         throw new Error('Microphone capture is unavailable in this environment.');
       }
+      window.dispatchEvent(new CustomEvent('novaura:music_pause_player'));
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
       recStreamRef.current = stream;
 
       // Live VU meter + optional BPM click metronome
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      audioCtxRef.current = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      const tickMeter = () => {
-        analyser.getByteTimeDomainData(data);
-        let peak = 0;
-        for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i] - 128) / 128);
-        setMicLevel(Math.min(1, peak * 1.8));
-        meterRafRef.current = requestAnimationFrame(tickMeter);
-      };
-      tickMeter();
-
-      if (metronomeOn) {
-        const beatMs = Math.max(250, Math.round(60000 / Math.max(50, Math.min(220, metronomeBpm))));
-        let beat = 0;
-        const click = () => {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.frequency.value = beat % 4 === 0 ? 1100 : 760;
-          gain.gain.setValueAtTime(0.14, ctx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.04);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start();
-          osc.stop(ctx.currentTime + 0.05);
-          beat++;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        audioCtxRef.current = ctx;
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const tickMeter = () => {
+          if (!mountedRef.current || !audioCtxRef.current || audioCtxRef.current.state === 'closed') return;
+          analyser.getByteTimeDomainData(data);
+          let peak = 0;
+          for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i] - 128) / 128);
+          setMicLevel(Math.min(1, peak * 1.8));
+          meterRafRef.current = requestAnimationFrame(tickMeter);
         };
-        click();
-        metroTimerRef.current = setInterval(click, beatMs);
+        tickMeter();
+
+        if (metronomeOn) {
+          const beatMs = Math.max(250, Math.round(60000 / Math.max(50, Math.min(220, metronomeBpm))));
+          let beat = 0;
+          const click = () => {
+            if (!mountedRef.current || !audioCtxRef.current || audioCtxRef.current.state === 'closed') return;
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.frequency.value = beat % 4 === 0 ? 1100 : 760;
+            gain.gain.setValueAtTime(0.14, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.04);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.05);
+            beat++;
+          };
+          click();
+          metroTimerRef.current = setInterval(click, beatMs);
+        }
       }
 
       recChunksRef.current = [];
@@ -162,8 +219,16 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
       mr.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) recChunksRef.current.push(e.data);
       };
+      mr.onerror = (e) => {
+        stopRecording();
+        if (mountedRef.current) {
+          say?.(e?.error?.message || 'Microphone recording failed.');
+        }
+      };
       mr.onstop = () => {
+        if (!mountedRef.current) return;
         const blob = new Blob(recChunksRef.current, { type: mr.mimeType || 'audio/webm' });
+        if (!blob.size) return;
         loadSourceBlob(blob, `Live Recording (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`);
         say?.('Live recording captured! Click "Analyze & Plan Revision" to inspect and polish it.', 'good');
       };
@@ -172,23 +237,13 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
       setIsRecording(true);
       recTimerRef.current = setInterval(() => setRecordSec(s => s + 1), 1000);
     } catch (err) {
-      say?.(err.message || 'Could not start microphone recording.');
+      stopRecording();
+      if (mountedRef.current) {
+        say?.(err.message || 'Could not start microphone recording.');
+      }
+    } finally {
+      startingRecRef.current = false;
     }
-  };
-
-  const stopRecording = () => {
-    clearInterval(recTimerRef.current);
-    clearInterval(metroTimerRef.current);
-    cancelAnimationFrame(meterRafRef.current);
-    setMicLevel(0);
-    setIsRecording(false);
-    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
-      mediaRecRef.current.stop();
-    }
-    recStreamRef.current?.getTracks().forEach(t => t.stop());
-    recStreamRef.current = null;
-    audioCtxRef.current?.close?.().catch(() => {});
-    audioCtxRef.current = null;
   };
 
   const handleFileUpload = (file) => {
@@ -251,24 +306,29 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
         spec: { genre, bpm: analysis?.estimatedBpm || 115, key: analysis?.estimatedKey || 'C major', lyrics },
         onProgress: (p) => setReviseStatus(p.status || (p.max ? `Re-synthesizing step ${p.value}/${p.max}` : 'Processing…')),
       });
+      if (!mountedRef.current) return;
       setRevisedResult(out);
-      setRevisedUrl(prev => {
-        if (prev) URL.revokeObjectURL(prev);
-        return URL.createObjectURL(out.blob);
-      });
+      setSavedRevisedTrack(null);
+      const nextRevisedUrl = URL.createObjectURL(out.blob);
+      if (revisedUrlRef.current) URL.revokeObjectURL(revisedUrlRef.current);
+      revisedUrlRef.current = nextRevisedUrl;
+      setRevisedUrl(nextRevisedUrl);
       setAbMode('revised');
       say?.(`Revision ready! Toggle A/B below to compare Original vs ${mode === 'dsp' ? 'DSP Master' : 'AI Revised'}.`, 'good');
     } catch (err) {
-      say?.(err.message || 'Revision failed.');
+      if (mountedRef.current) say?.(err.message || 'Revision failed.');
     } finally {
-      setRevising(false);
-      setReviseStatus('');
+      if (mountedRef.current) {
+        setRevising(false);
+        setReviseStatus('');
+      }
     }
   };
 
-  const handleSaveRevisedToLibrary = async () => {
-    if (!revisedResult?.blob) return;
-    await saveAudioFile(revisedResult.blob, {
+  const persistRevisedOnce = async () => {
+    if (!revisedResult?.blob) return null;
+    if (savedRevisedTrack) return savedRevisedTrack;
+    const saved = await saveAudioFile(revisedResult.blob, {
       title: revisedResult.title,
       spec: {
         genre,
@@ -277,8 +337,24 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
         lyrics: plan?.revisedLyrics || lyrics,
       },
     });
-    onSaved?.();
-    say?.(`Saved "${revisedResult.title}" to Music Studio Library!`, 'good');
+    if (mountedRef.current) setSavedRevisedTrack(saved);
+    await onSaved?.();
+    return saved;
+  };
+
+  const handleSaveRevisedToLibrary = async () => {
+    if (!revisedResult?.blob || savingRevised || savedRevisedTrack) return;
+    setSavingRevised(true);
+    try {
+      await persistRevisedOnce();
+      if (mountedRef.current) {
+        say?.(`Saved "${revisedResult.title}" to Music Studio Library!`, 'good');
+      }
+    } catch (err) {
+      if (mountedRef.current) say?.(err.message || 'Could not save revised track.');
+    } finally {
+      if (mountedRef.current) setSavingRevised(false);
+    }
   };
 
   const activePlayerUrl = abMode === 'revised' && revisedUrl ? revisedUrl : sourceUrl;
@@ -668,11 +744,34 @@ export default function AnalyzeRevisePanel({ initialTrack = null, tracks = [], m
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={savingRevised || Boolean(savedRevisedTrack)}
                 onClick={handleSaveRevisedToLibrary}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-sans font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-55 text-white font-sans font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:cursor-default"
               >
-                <Save className="w-3.5 h-3.5" /> Save Revised to Library
+                {savingRevised ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : savedRevisedTrack ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                {savedRevisedTrack ? 'Saved to Library' : 'Save Revised to Library'}
               </button>
+              {onSendToDaw && (
+                <button
+                  type="button"
+                  disabled={savingRevised}
+                  onClick={async () => {
+                    if (savingRevised) return;
+                    setSavingRevised(true);
+                    try {
+                      const saved = await persistRevisedOnce();
+                      if (saved) onSendToDaw(saved);
+                    } catch (err) {
+                      if (mountedRef.current) say?.(err.message || 'Could not open track in DAW.');
+                    } finally {
+                      if (mountedRef.current) setSavingRevised(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-55 text-white font-sans font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Layers className="w-3.5 h-3.5" /> Open in DAW / Stems
+                </button>
+              )}
               <a
                 href={revisedUrl}
                 download={`${(trackTitle || 'revised').replace(/[^a-z0-9]+/gi, '_')}_revised.wav`}
