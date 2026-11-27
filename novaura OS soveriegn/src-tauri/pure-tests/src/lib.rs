@@ -30,6 +30,9 @@ pub mod tor_tls_rules;
 #[path = "../../src/tor_http_rules.rs"]
 pub mod tor_http_rules;
 
+#[path = "../../src/tor_cookie_rules.rs"]
+pub mod tor_cookie_rules;
+
 #[path = "../../src/aunlock_devices_rules.rs"]
 pub mod aunlock_devices_rules;
 
