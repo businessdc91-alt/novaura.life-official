@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 
 pub const MAX_COOKIES_PER_JAR: usize = 300;
 /// RFC 6265bis limits, the same in every browser: a longer name plus value ignores the
-/// whole line; a longer attribute value ignores that attribute.
+/// whole line; a longer attribute value ignores that attribute. A default path over the
+/// attribute limit refuses the cookie, so long request paths can't grow the jar.
 const MAX_NAME_VALUE_BYTES: usize = 4096;
 const MAX_ATTRIBUTE_VALUE_BYTES: usize = 1024;
 /// RFC 6265bis: no cookie lives longer than 400 days.
@@ -91,6 +92,9 @@ impl CookieJar {
             Some(p) if p.starts_with('/') => p.to_string(),
             _ => default_path(request_url.path()),
         };
+        if path.len() > MAX_ATTRIBUTE_VALUE_BYTES {
+            return false;
+        }
         if sc.secure && !secure_origin {
             return false;
         }
@@ -119,7 +123,7 @@ impl CookieJar {
             && !secure_origin
             && self.cookies.iter().any(|c| {
                 c.secure
-                    && c.name == sc.name
+                    && effective_name(&c.name, &c.value) == effective_name(sc.name, sc.value)
                     && (domain_match(&c.domain, &domain) || domain_match(&domain, &c.domain))
                     && path_match(&path, &c.path)
             })
@@ -255,8 +259,19 @@ fn trim_wsp(s: &str) -> &str {
     s.trim_matches([' ', '\t'])
 }
 
+/// The name a server reads. A nameless cookie is sent as its value alone, so its name is
+/// the value up to its first `=`, or all of it when there is none.
+fn effective_name<'a>(name: &'a str, value: &'a str) -> &'a str {
+    if !name.is_empty() {
+        return name;
+    }
+    trim_wsp(value.split_once('=').map_or(value, |(n, _)| n))
+}
+
 /// RFC 6265bis §5.6. `None` when the line is ignored entirely: a control character (tab
-/// aside), no name and no value, or a name plus value over 4096 octets.
+/// aside), no name and no value, a name plus value over 4096 octets, or (stricter than
+/// the RFC) a nameless value containing `=`, which a server would read as another
+/// cookie's name and value.
 fn parse_set_cookie(line: &str) -> Option<SetCookie<'_>> {
     if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return None;
@@ -266,6 +281,9 @@ fn parse_set_cookie(line: &str) -> Option<SetCookie<'_>> {
     let (name, value) = pair.split_once('=').unwrap_or(("", pair));
     let (name, value) = (trim_wsp(name), trim_wsp(value));
     if (name.is_empty() && value.is_empty()) || name.len() + value.len() > MAX_NAME_VALUE_BYTES {
+        return None;
+    }
+    if name.is_empty() && value.contains('=') {
         return None;
     }
     let mut c = SetCookie {
@@ -677,6 +695,15 @@ mod tests {
         assert!(set(&mut j, &format!("l=1; Path=/x; Path={long}"), site));
         assert!(get(&j, "https://example.com/x").unwrap().starts_with("l=1; "));
         assert!(!get(&j, site).unwrap().contains("l=1"));
+        // A default path is bounded like a Path attribute, so long request paths can't grow the jar.
+        let dir = |n: usize| format!("https://example.com/{}/x", "a".repeat(n));
+        assert!(set(&mut j, "dp=1", &dir(1023)));
+        assert!(!set(&mut j, "dp=2", &dir(1024)));
+        assert!(!set(&mut j, "big=1", &dir(2048)));
+        assert!(set(&mut j, "big=1; Path=/", &dir(2048)));
+        // A nameless value with `=` would reach the server as another cookie's name and value.
+        assert!(!set(&mut j, "=a=b", site));
+        assert!(!set(&mut j, " \t= x=1", site));
     }
     #[test] fn cross_site_subresources_cannot_set_samesite_cookies() {
         let site = "https://tracker.example/";
@@ -698,10 +725,17 @@ mod tests {
             ("sid=evil; Domain=example.com", "http://a.example.com/"),
             ("sid=evil; Max-Age=0; Domain=example.com", "http://www.example.com/"),
             ("sid=evil; Path=/deeper", "http://www.example.com/"),
+            ("=sid=evil; Path=/deeper", "http://www.example.com/"),
+            ("sid; Path=/deeper", "http://www.example.com/"),
         ] {
             assert!(!set(&mut j, line, from), "{line} from {from}");
         }
         assert_eq!(get(&j, "https://www.example.com/deeper").as_deref(), Some("sid=good"));
+        // The check compares the name a server reads, whatever the parser lets through.
+        assert_eq!(effective_name("", "sid=evil"), "sid");
+        assert_eq!(effective_name("", " sid \t=x"), "sid");
+        assert_eq!(effective_name("", "token"), "token");
+        assert_eq!(effective_name("sid", "a=b"), "sid");
         assert!(set(&mut j, "other=1", "http://www.example.com/"));
         assert!(set(&mut j, "sid=new; Secure; Domain=example.com", "https://www.example.com/"));
         assert_eq!(get(&j, "https://www.example.com/").as_deref(), Some("sid=new; other=1"));
