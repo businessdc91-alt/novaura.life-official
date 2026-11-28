@@ -102,28 +102,6 @@ mod tunnel_hardening_tests {
     }
 
     #[test]
-    fn square_timestamp_freshness_enforces_300s_replay_window() {
-        // 1970-01-01T00:00:00Z == 0
-        assert_eq!(parse_rfc3339_utc_secs("1970-01-01T00:00:00Z"), Some(0));
-        // 2026-11-27T02:00:00Z with offset +02:00 equals 2026-11-27T00:00:00Z
-        let utc = parse_rfc3339_utc_secs("2026-11-27T00:00:00Z").unwrap();
-        let plus2 = parse_rfc3339_utc_secs("2026-11-27T02:00:00.500+02:00").unwrap();
-        assert_eq!(utc, plus2);
-
-        // Fresh timestamp passes
-        assert!(validate_square_event_freshness(Some("2026-11-27T00:00:00Z"), utc + 120).is_ok());
-        // Absent timestamp passes (optional per spec)
-        assert!(validate_square_event_freshness(None, utc + 9999).is_ok());
-        // Stale > 300s rejected
-        assert!(validate_square_event_freshness(Some("2026-11-27T00:00:00Z"), utc + 301).is_err());
-        // Far future > 300s rejected
-        assert!(validate_square_event_freshness(Some("2026-11-27T00:00:00Z"), utc - 301).is_err());
-        // Malformed / non-ASCII UTF-8 timestamp rejected without panic
-        assert!(validate_square_event_freshness(Some("not-a-timestamp"), utc).is_err());
-        assert!(validate_square_event_freshness(Some("🚀🚀🚀🚀🚀🚀🚀🚀"), utc).is_err());
-    }
-
-    #[test]
     fn custom_public_url_and_host_header_reject_xss_and_poisoning() {
         assert_eq!(
             validate_custom_public_url("https://Shop.Example.COM/").unwrap(),
@@ -145,8 +123,6 @@ mod tunnel_hardening_tests {
 
     #[test]
     fn webhook_event_classifier_enforces_strict_paid_event_allowlist() {
-        let now = parse_rfc3339_utc_secs("2026-11-27T00:00:00Z").unwrap();
-
         // Stripe paid checkout.session.completed -> MarkPaid
         let stripe_paid = serde_json::json!({
             "id": "evt_paid_1",
@@ -154,10 +130,11 @@ mod tunnel_hardening_tests {
             "data": { "object": { "client_reference_id": "ord_1", "payment_status": "paid", "amount_total": 8497 } }
         });
         assert_eq!(
-            classify_webhook_event("stripe", &stripe_paid, now).unwrap(),
+            classify_webhook_event("stripe", &stripe_paid).unwrap(),
             WebhookEventAction::MarkPaid {
                 event_id: "evt_paid_1".into(),
                 matched_order_id: "ord_1".into(),
+                gateway_ref: String::new(),
                 amount_cents: Some(8497),
             }
         );
@@ -169,7 +146,7 @@ mod tunnel_hardening_tests {
             "data": { "object": { "client_reference_id": "ord_1", "payment_status": "unpaid" } }
         });
         assert!(matches!(
-            classify_webhook_event("stripe", &stripe_unpaid, now).unwrap(),
+            classify_webhook_event("stripe", &stripe_unpaid).unwrap(),
             WebhookEventAction::Ignore { .. }
         ));
 
@@ -188,14 +165,14 @@ mod tunnel_hardening_tests {
             });
             assert!(
                 matches!(
-                    classify_webhook_event("stripe", &evt, now).unwrap(),
+                    classify_webhook_event("stripe", &evt).unwrap(),
                     WebhookEventAction::Ignore { .. }
                 ),
                 "Expected Stripe event {bad_type} to be ignored"
             );
         }
 
-        // Square COMPLETED with fresh timestamp -> MarkPaid; PENDING -> Ignore; stale -> Err
+        // Square COMPLETED -> MarkPaid (whatever its age: Square retries keep created_at); PENDING -> Ignore
         let sq_ok = serde_json::json!({
             "event_id": "sq_evt_1",
             "type": "payment.updated",
@@ -203,10 +180,9 @@ mod tunnel_hardening_tests {
             "data": { "object": { "payment": { "status": "COMPLETED", "reference_id": "ord_sq_1", "amount_money": { "amount": 5000 } } } }
         });
         assert!(matches!(
-            classify_webhook_event("square", &sq_ok, now + 10).unwrap(),
+            classify_webhook_event("square", &sq_ok).unwrap(),
             WebhookEventAction::MarkPaid { amount_cents: Some(5000), .. }
         ));
-        assert!(classify_webhook_event("square", &sq_ok, now + 900).is_err());
 
         let sq_pending = serde_json::json!({
             "event_id": "sq_evt_2",
@@ -215,7 +191,7 @@ mod tunnel_hardening_tests {
             "data": { "object": { "payment": { "status": "PENDING", "reference_id": "ord_sq_1" } } }
         });
         assert!(matches!(
-            classify_webhook_event("square", &sq_pending, now + 10).unwrap(),
+            classify_webhook_event("square", &sq_pending).unwrap(),
             WebhookEventAction::Ignore { .. }
         ));
 
@@ -226,10 +202,11 @@ mod tunnel_hardening_tests {
             "resource": { "custom_id": "ord_pp_1", "amount": { "value": "84.97" } }
         });
         assert_eq!(
-            classify_webhook_event("paypal", &pp_ok, now).unwrap(),
+            classify_webhook_event("paypal", &pp_ok).unwrap(),
             WebhookEventAction::MarkPaid {
                 event_id: "WH-PP-1".into(),
                 matched_order_id: "ord_pp_1".into(),
+                gateway_ref: String::new(),
                 amount_cents: Some(8497),
             }
         );
@@ -239,7 +216,7 @@ mod tunnel_hardening_tests {
             "resource": { "custom_id": "ord_pp_1" }
         });
         assert!(matches!(
-            classify_webhook_event("paypal", &pp_bad, now).unwrap(),
+            classify_webhook_event("paypal", &pp_bad).unwrap(),
             WebhookEventAction::Ignore { .. }
         ));
     }
@@ -260,6 +237,105 @@ mod tunnel_hardening_tests {
         let mac = hmac_sha256(secret.as_bytes(), &msg);
         let hdr = format!("t={now},v1={}", hex_encode(&mac));
         assert!(verify_stripe_signature_bytes(secret, raw_bytes, &hdr, now + 5).is_ok());
+    }
+}
+
+/// Pillar 3 fix wave (2026-11-27 re-verification): N1, M2, I4, I1/N3, I2/N2, M3, M1.
+#[cfg(test)]
+mod tunnel_fix_wave_tests {
+    use super::tunnel_rules::*;
+
+    fn square_completed(created_at: &str) -> serde_json::Value {
+        serde_json::json!({
+            "event_id": "sq_evt_retry_1",
+            "type": "payment.updated",
+            "created_at": created_at,
+            "data": { "object": { "payment": {
+                "status": "COMPLETED",
+                "reference_id": "ord_live_1_1",
+                "amount_money": { "amount": 5499 }
+            } } }
+        })
+    }
+
+    #[test]
+    fn n1_square_retries_of_old_events_are_accepted_for_72h_plus() {
+        // Square redelivers failed webhooks for up to 72 h with the ORIGINAL created_at, so the
+        // classifier must not look at the event's age at all (signature + event-id dedup stop
+        // replays). Ages here are relative to a fixed "now" that the classifier no longer takes.
+        for created_at in [
+            "2026-11-27T00:00:00Z",      // fresh
+            "2026-11-26T23:50:00Z",      // 10 min old (the reviewer's live repro)
+            "2026-11-24T01:00:00Z",      // ~71 h old
+            "2026-11-23T23:59:00Z",      // just over 72 h old
+            "not-a-timestamp",           // never parsed
+        ] {
+            let evt = square_completed(created_at);
+            let action = classify_webhook_event("square", &evt);
+            assert!(
+                matches!(action, Ok(WebhookEventAction::MarkPaid { amount_cents: Some(5499), .. })),
+                "signed Square COMPLETED event created_at={created_at} must be accepted, got {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn n1_replay_after_dedup_eviction_never_changes_a_paid_order() {
+        // Already paid: a replayed (or second) paid event changes nothing, whatever its amount.
+        assert_eq!(decide_mark_paid(PAID_ORDER_STATUS, 5499, Some(5499)), MarkPaidDecision::AlreadyPaid);
+        assert_eq!(decide_mark_paid(PAID_ORDER_STATUS, 5499, Some(1)), MarkPaidDecision::AlreadyPaid);
+        assert_eq!(decide_mark_paid(PAID_ORDER_STATUS, 5499, None), MarkPaidDecision::AlreadyPaid);
+        // Unpaid: underpaid stays unpaid; exact / over / unreported amount applies.
+        assert!(matches!(decide_mark_paid("AWAITING_PAYMENT", 5499, Some(5498)), MarkPaidDecision::Underpaid { .. }));
+        assert_eq!(decide_mark_paid("AWAITING_PAYMENT", 5499, Some(5499)), MarkPaidDecision::Apply);
+        assert_eq!(decide_mark_paid("AWAITING_PAYMENT", 5499, Some(6000)), MarkPaidDecision::Apply);
+        assert_eq!(decide_mark_paid("AWAITING_PAYMENT", 5499, None), MarkPaidDecision::Apply);
+    }
+
+    #[test]
+    fn m2_square_matches_by_our_stored_gateway_ref_never_by_square_id_as_our_id() {
+        // A payment-link payment: Square sends ITS order id, not our reference_id.
+        let evt = serde_json::json!({
+            "event_id": "sq_evt_link_1",
+            "type": "payment.updated",
+            "data": { "object": { "payment": {
+                "status": "COMPLETED",
+                "order_id": "SQ_ORDER_77",
+                "amount_money": { "amount": 5499 }
+            } } }
+        });
+        let action = classify_webhook_event("square", &evt).unwrap();
+        let WebhookEventAction::MarkPaid { matched_order_id, gateway_ref, .. } = action else {
+            panic!("expected MarkPaid");
+        };
+        assert_eq!(matched_order_id, "", "Square's order id must never be treated as our order id");
+        assert_eq!(gateway_ref, "SQ_ORDER_77");
+
+        let orders = [
+            WebhookOrderRef { id: "ord_live_1_1", rail: "square", gateway_ref: "SQ_ORDER_11" },
+            // An order whose OUR id happens to equal Square's id string must not match by id.
+            WebhookOrderRef { id: "SQ_ORDER_77", rail: "stripe", gateway_ref: "" },
+            WebhookOrderRef { id: "ord_live_1_3", rail: "square", gateway_ref: "SQ_ORDER_77" },
+        ];
+        assert_eq!(find_webhook_order(&orders, "square", &matched_order_id, &gateway_ref), Some(2));
+        // Our own id (reference_id / client_reference_id) wins when present.
+        assert_eq!(find_webhook_order(&orders, "square", "ord_live_1_1", "SQ_ORDER_77"), Some(0));
+        // Same gateway id on another rail never matches; empty refs never match.
+        assert_eq!(find_webhook_order(&orders, "stripe", "", "SQ_ORDER_11"), None);
+        assert_eq!(find_webhook_order(&orders, "stripe", "", ""), None);
+        assert_eq!(find_webhook_order(&orders, "square", "", "SQ_UNKNOWN"), None);
+
+        // Stripe: client_reference_id is ours; the session id is kept as the gateway ref.
+        let stripe = serde_json::json!({
+            "id": "evt_s_1",
+            "type": "checkout.session.completed",
+            "data": { "object": { "id": "cs_test_abc", "client_reference_id": "ord_live_1_1", "payment_status": "paid", "amount_total": 5499 } }
+        });
+        assert!(matches!(
+            classify_webhook_event("stripe", &stripe).unwrap(),
+            WebhookEventAction::MarkPaid { ref matched_order_id, ref gateway_ref, .. }
+                if matched_order_id == "ord_live_1_1" && gateway_ref == "cs_test_abc"
+        ));
     }
 }
 

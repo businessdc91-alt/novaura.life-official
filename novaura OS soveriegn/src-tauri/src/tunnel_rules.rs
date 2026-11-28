@@ -77,7 +77,10 @@ pub enum ChunkDecodeState {
 pub enum WebhookEventAction {
     MarkPaid {
         event_id: String,
+        /// Our own order id, when the gateway echoes it back.
         matched_order_id: String,
+        /// The gateway's own checkout id (Stripe session id, Square order id).
+        gateway_ref: String,
         amount_cents: Option<i64>,
     },
     Ignore {
@@ -856,101 +859,6 @@ pub fn verify_square_signature(
     verify_square_signature_bytes(signature_key, notification_url, raw_body.as_bytes(), sig_header_b64)
 }
 
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
-        _ => 0,
-    }
-}
-
-/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) into Unix UTC seconds.
-pub fn parse_rfc3339_utc_secs(ts: &str) -> Option<i64> {
-    let s = ts.trim();
-    if !s.is_ascii() || s.len() < 20 {
-        return None;
-    }
-    let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let year = s[0..4].parse::<i64>().ok()?;
-    let month = s[5..7].parse::<u32>().ok()?;
-    let day = s[8..10].parse::<u32>().ok()?;
-    let hour = s[11..13].parse::<u32>().ok()?;
-    let minute = s[14..16].parse::<u32>().ok()?;
-    let second = s[17..19].parse::<u32>().ok()?;
-
-    if !(1970..=2999).contains(&year)
-        || !(1..=12).contains(&month)
-        || day < 1
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-
-    let mut rest = &s[19..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
-            return None;
-        }
-        rest = &after_dot[digits..];
-    }
-
-    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("z") {
-        0
-    } else if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' {
-        let sign = if rest.as_bytes()[0] == b'+' { 1i64 } else { -1i64 };
-        let oh = rest[1..3].parse::<i64>().ok()?;
-        let om = rest[4..6].parse::<i64>().ok()?;
-        if oh > 23 || om > 59 {
-            return None;
-        }
-        sign * (oh * 3600 + om * 60)
-    } else {
-        return None;
-    };
-
-    // Howard Hinnant civil-from-days inverse
-    let y_adj = year - if month <= 2 { 1 } else { 0 };
-    let era = y_adj.div_euclid(400);
-    let yoe = (y_adj - era * 400) as u64;
-    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + (doe as i64) - 719_468;
-
-    let local_secs = days
-        .checked_mul(86_400)?
-        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?;
-    local_secs.checked_sub(tz_offset_secs)
-}
-
-/// Validate Square webhook `created_at` freshness against the 300s replay tolerance window when present.
-pub fn validate_square_event_freshness(
-    created_at: Option<&str>,
-    now_unix_secs: i64,
-) -> Result<(), String> {
-    let Some(raw) = created_at.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let ts = parse_rfc3339_utc_secs(raw)
-        .ok_or_else(|| "Malformed Square webhook created_at timestamp.".to_string())?;
-    if (now_unix_secs - ts).abs() > STRIPE_TIMESTAMP_TOLERANCE_SECS {
-        return Err("Square webhook timestamp outside replay tolerance window.".into());
-    }
-    Ok(())
-}
-
 fn parse_usd_decimal_to_cents(raw: &str) -> Option<i64> {
     let clean = raw.trim();
     if clean.is_empty() || clean.starts_with('-') {
@@ -963,14 +871,17 @@ fn parse_usd_decimal_to_cents(raw: &str) -> Option<i64> {
     Some((val * 100.0).round() as i64)
 }
 
-/// Enforce strict paid-event allowlist and freshness rules across Stripe, Square, and PayPal webhooks.
+/// Enforce the strict paid-event allowlist across Stripe and Square webhooks.
 /// Non-paid events (`expired`, `payment_failed`, `refunded`, `dispute`, unpaid sessions, pending Square payments)
 /// return `Ok(WebhookEventAction::Ignore)` and must NEVER mark an order paid.
-pub fn classify_webhook_event(
-    rail: &str,
-    evt: &serde_json::Value,
-    now_unix_secs: i64,
-) -> Result<WebhookEventAction, String> {
+///
+/// There is deliberately no event-age window. Stripe re-signs every delivery attempt (its
+/// signature timestamp is checked in `verify_stripe_signature_bytes`), but Square keeps the
+/// original `created_at` and redelivers failed webhooks for up to 72 h, so an age window would
+/// reject the retry that delivers a real payment after the PC or tunnel was down. Replays are
+/// stopped by the signature plus the bounded event-id dedup, and a replay after dedup eviction is
+/// harmless: `decide_mark_paid` never changes an order that is already paid.
+pub fn classify_webhook_event(rail: &str, evt: &serde_json::Value) -> Result<WebhookEventAction, String> {
     match rail {
         "stripe" => {
             let event_id = evt
@@ -1007,17 +918,16 @@ pub fn classify_webhook_event(
             let amount_cents = evt
                 .pointer("/data/object/amount_total")
                 .and_then(|v| v.as_i64());
+            let gateway_ref = json_str(evt, "/data/object/id");
 
             Ok(WebhookEventAction::MarkPaid {
                 event_id,
                 matched_order_id,
+                gateway_ref,
                 amount_cents,
             })
         }
         "square" => {
-            let created_at = evt.get("created_at").and_then(|v| v.as_str());
-            validate_square_event_freshness(created_at, now_unix_secs)?;
-
             let event_id = evt
                 .get("event_id")
                 .or_else(|| evt.get("id"))
@@ -1043,14 +953,11 @@ pub fn classify_webhook_event(
                 });
             }
 
-            let matched_order_id = evt
-                .pointer("/data/object/payment/reference_id")
-                .or_else(|| evt.pointer("/data/object/payment/order_id"))
-                .or_else(|| evt.pointer("/data/object/reference_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            // Our own order id only arrives as `reference_id` when Square echoes it on the payment.
+            // `payment.order_id` is SQUARE's order id (from the payment link we created), never ours:
+            // it is matched against the `gateway_ref` we stored at checkout, not against our ids.
+            let matched_order_id = json_str(evt, "/data/object/payment/reference_id");
+            let gateway_ref = json_str(evt, "/data/object/payment/order_id");
             let amount_cents = evt
                 .pointer("/data/object/payment/amount_money/amount")
                 .and_then(|v| v.as_i64());
@@ -1058,6 +965,7 @@ pub fn classify_webhook_event(
             Ok(WebhookEventAction::MarkPaid {
                 event_id,
                 matched_order_id,
+                gateway_ref,
                 amount_cents,
             })
         }
@@ -1094,11 +1002,77 @@ pub fn classify_webhook_event(
             Ok(WebhookEventAction::MarkPaid {
                 event_id,
                 matched_order_id,
+                gateway_ref: String::new(),
                 amount_cents,
             })
         }
         other => Err(format!("Unsupported webhook rail '{other}'.")),
     }
+}
+
+fn json_str(evt: &serde_json::Value, pointer: &str) -> String {
+    evt.pointer(pointer)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// The fields of a stored order that a verified webhook may be matched against.
+#[derive(Debug, Clone, Copy)]
+pub struct WebhookOrderRef<'a> {
+    pub id: &'a str,
+    pub rail: &'a str,
+    /// The gateway's own id for this checkout (Stripe session id, Square order id), stored when
+    /// the hosted checkout was created. Empty when no gateway session exists.
+    pub gateway_ref: &'a str,
+}
+
+/// Find the stored order a verified paid webhook belongs to.
+/// 1. Our own order id (Stripe `client_reference_id`, Square `reference_id`) wins.
+/// 2. Otherwise the gateway's id is matched against the `gateway_ref` we stored, on the same rail.
+///    A gateway id is never compared with our order ids.
+pub fn find_webhook_order(orders: &[WebhookOrderRef<'_>], rail: &str, our_order_id: &str, gateway_ref: &str) -> Option<usize> {
+    let our = our_order_id.trim();
+    if !our.is_empty() {
+        if let Some(idx) = orders.iter().position(|o| o.id == our) {
+            return Some(idx);
+        }
+    }
+    let gw = gateway_ref.trim();
+    if gw.is_empty() {
+        return None;
+    }
+    orders
+        .iter()
+        .position(|o| o.rail == rail && !o.gateway_ref.is_empty() && o.gateway_ref == gw)
+}
+
+/// What a verified paid webhook may do to the order it matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkPaidDecision {
+    /// The order is already paid: nothing changes (replays, second events for the same payment).
+    AlreadyPaid,
+    /// The reported amount is below the authoritative order total: the order is left unpaid.
+    Underpaid { reason: String },
+    /// Mark the order paid.
+    Apply,
+}
+
+pub const PAID_ORDER_STATUS: &str = "PAID_WEBHOOK_VERIFIED";
+
+pub fn decide_mark_paid(current_status: &str, expected_gross_cents: i64, paid_amount_cents: Option<i64>) -> MarkPaidDecision {
+    if current_status == PAID_ORDER_STATUS {
+        return MarkPaidDecision::AlreadyPaid;
+    }
+    if let Some(paid) = paid_amount_cents {
+        if paid < expected_gross_cents {
+            return MarkPaidDecision::Underpaid {
+                reason: format!("Paid amount ({paid}) is below authoritative order total ({expected_gross_cents})."),
+            };
+        }
+    }
+    MarkPaidDecision::Apply
 }
 
 /// Escape untrusted text safely for HTML responses (receipts / review pages).

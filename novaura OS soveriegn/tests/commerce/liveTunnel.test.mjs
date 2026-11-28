@@ -704,7 +704,8 @@ test('10. P3-C7 & P3-C4 & P3-H8: Companion server random adminToken, loopback-on
     const upRes = await fetch(`${url}/s/${store.slug}`);
     assert.equal(upRes.status, 200);
 
-    // 6. Square webhook with stale created_at (>300s) MUST fail 401 (proving BOTH secret preservation & replay window!)
+    // 6. N1: a signed Square event created 10 min ago (a Square retry) is VERIFIED, not rejected
+    //    (it also proves the signature key survived the empty hot-sync). No order matches here.
     const staleSqBody = JSON.stringify({
       event_id: 'sq_stale_1',
       type: 'payment.updated',
@@ -719,7 +720,10 @@ test('10. P3-C7 & P3-C4 & P3-H8: Companion server random adminToken, loopback-on
       },
       body: staleSqBody,
     });
-    assert.equal(staleRes.status, 401);
+    assert.equal(staleRes.status, 200);
+    const staleJson = await staleRes.json();
+    assert.equal(staleJson.verified, true);
+    assert.equal(staleJson.matched, false);
 
     // 7. Square webhook with fresh created_at & PENDING status is ignored (200 { ignored: true })
     const pendSqBody = JSON.stringify({
@@ -797,5 +801,94 @@ test('12. I3.3: `node scripts/commerce-live-server.mjs` starts and serves /healt
     assert.equal((await health.json()).ok, true);
   } finally {
     child.kill();
+  }
+});
+
+async function startCompanionStore({ name, rail = 'square', webhookSecrets = {}, allowLocalTestCheckout = false, product = {} }) {
+  const restoreDb = patchCommerceDb();
+  const store = await saveStore(createBlankStore({ name, primaryRail: rail }));
+  const prod = await saveProduct({
+    storeId: store.id,
+    sku: 'FIX-1',
+    title: 'Walnut Desk Tray',
+    retailCents: 4999,
+    shippingCents: 500,
+    supplierCostCents: 1400,
+    supplierShippingCents: 300,
+    supplier: 'unlinked',
+    ...product,
+  });
+  const srv = createLiveCommerceServer({ host: '127.0.0.1', port: 0 });
+  const { url, adminToken } = await srv.start();
+  await startCommerceTunnel({
+    store,
+    products: [prod],
+    mode: 'local',
+    companionUrl: url,
+    adminToken,
+    allowLocalTestCheckout,
+    webhookSecrets,
+  });
+  const stop = async () => {
+    await srv.stop();
+    restoreDb();
+  };
+  return { store, prod, srv, url, adminToken, stop };
+}
+
+const TEST_SHIPPING = { name: 'Rowan Hale', email: 'rowan@example.com', address1: '18 Birch Row', city: 'Austin', state: 'TX', postalCode: '78701', country: 'US' };
+
+async function createCheckout(url, slug, prodId, { rail = 'square', headers = {} } = {}) {
+  const res = await fetch(`${url}/api/stores/${slug}/checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ rail, shipping: TEST_SHIPPING, items: [{ id: prodId, quantity: 1 }] }),
+  });
+  const body = await res.json().catch(() => ({}));
+  return { res, body };
+}
+
+test('13. N1/M2: a 71-hour-old signed Square retry marks the order paid; Square\'s own order id is never taken as ours', async () => {
+  const sqKey = 'sq_sig_key_fix_wave';
+  const ctx = await startCompanionStore({ name: 'Square Retry Store', webhookSecrets: { squareSignatureKey: sqKey } });
+  try {
+    const sqUrl = `${ctx.url}/api/webhooks/square`;
+    const { body: co } = await createCheckout(ctx.url, ctx.store.slug, ctx.prod.id);
+    assert.ok(co.orderId);
+
+    // Square's order id that happens to equal our order id string must NOT match by our id.
+    const spoofBody = JSON.stringify({
+      event_id: 'sq_evt_gw_only',
+      type: 'payment.updated',
+      created_at: new Date().toISOString(),
+      data: { object: { payment: { status: 'COMPLETED', order_id: co.orderId, amount_money: { amount: 5499 } } } },
+    });
+    const spoof = await fetch(sqUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-square-hmacsha256-signature': signSquare(sqKey, sqUrl, spoofBody) },
+      body: spoofBody,
+    });
+    assert.equal(spoof.status, 200);
+    assert.equal((await spoof.json()).matched, false, 'payment.order_id is Square\'s id and must never match our order id');
+
+    // A retry delivered ~71 h after the event was created (Square keeps created_at) with our reference_id.
+    const retryBody = JSON.stringify({
+      event_id: 'sq_evt_retry_71h',
+      type: 'payment.updated',
+      created_at: new Date(Date.now() - 71 * 3600 * 1000).toISOString(),
+      data: { object: { payment: { status: 'COMPLETED', reference_id: co.orderId, amount_money: { amount: 5499 } } } },
+    });
+    const retry = await fetch(sqUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-square-hmacsha256-signature': signSquare(sqKey, sqUrl, retryBody) },
+      body: retryBody,
+    });
+    assert.equal(retry.status, 200, 'a signed Square retry must not be rejected for its age');
+    assert.equal((await retry.json()).matched, true);
+    const pulse = await getCommerceTunnelStatus({ companionUrl: ctx.url, adminToken: ctx.adminToken });
+    const paid = pulse.pendingOrders.find((o) => o.id === co.orderId);
+    assert.equal(paid?.status, 'PAID_WEBHOOK_VERIFIED');
+  } finally {
+    await ctx.stop();
   }
 });

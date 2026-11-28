@@ -99,21 +99,6 @@ function verifySquareSig(sigKey, notificationUrl, rawBodyBuf, headerB64) {
     : { ok: false, error: 'Square webhook HMAC-SHA256 verification failed.' };
 }
 
-function validateSquareTimestamp(createdAt, nowSecs = Math.floor(Date.now() / 1000)) {
-  if (createdAt === undefined || createdAt === null || String(createdAt).trim() === '') {
-    return { ok: true };
-  }
-  const ms = Date.parse(String(createdAt).trim());
-  if (!Number.isFinite(ms)) {
-    return { ok: false, error: 'Malformed Square webhook created_at timestamp.' };
-  }
-  const evtSecs = Math.floor(ms / 1000);
-  if (Math.abs(nowSecs - evtSecs) > STRIPE_TOLERANCE_SECS) {
-    return { ok: false, error: 'Square webhook timestamp outside 300s replay tolerance window.' };
-  }
-  return { ok: true };
-}
-
 function parseUsdDecimalToCents(val) {
   if (val === undefined || val === null) return null;
   const n = Number(val);
@@ -121,7 +106,10 @@ function parseUsdDecimalToCents(val) {
   return Math.round(n * 100);
 }
 
-function classifyWebhookEvent(rail, evt, nowSecs = Math.floor(Date.now() / 1000)) {
+// No event-age window (mirrors tunnel_rules.rs): Square keeps the original created_at and
+// redelivers failed webhooks for up to 72 h. The signature plus the bounded event-id dedup stop
+// replays, and an order that is already paid never changes.
+function classifyWebhookEvent(rail, evt) {
   if (rail === 'stripe') {
     const eventId = String(evt?.id || '').trim();
     const type = String(evt?.type || '');
@@ -139,15 +127,14 @@ function classifyWebhookEvent(rail, evt, nowSecs = Math.floor(Date.now() / 1000)
       };
     }
     const matchedOrderId = String(obj.client_reference_id || obj.metadata?.orderId || '').trim();
+    const gatewayRef = String(obj.id || '').trim();
     const amountCents = typeof obj.amount_total === 'number' && Number.isFinite(obj.amount_total)
       ? Math.round(obj.amount_total)
       : null;
-    return { ok: true, action: 'mark_paid', eventId, matchedOrderId, amountCents };
+    return { ok: true, action: 'mark_paid', eventId, matchedOrderId, gatewayRef, amountCents };
   }
 
   if (rail === 'square') {
-    const tsCheck = validateSquareTimestamp(evt?.created_at, nowSecs);
-    if (!tsCheck.ok) return { ok: false, error: tsCheck.error };
     const eventId = String(evt?.event_id || evt?.id || '').trim();
     const type = String(evt?.type || '');
     const pay = evt?.data?.object?.payment || {};
@@ -161,10 +148,13 @@ function classifyWebhookEvent(rail, evt, nowSecs = Math.floor(Date.now() / 1000)
         reason: `Ignored non-completed Square event (type='${type}', status='${status}').`,
       };
     }
-    const matchedOrderId = String(pay.reference_id || pay.order_id || evt?.data?.object?.reference_id || '').trim();
+    // Our own id arrives only as reference_id; payment.order_id is SQUARE's order id and is
+    // matched against the gateway ref stored at checkout, never against our order ids.
+    const matchedOrderId = String(pay.reference_id || '').trim();
+    const gatewayRef = String(pay.order_id || '').trim();
     const rawAmt = pay?.amount_money?.amount;
     const amountCents = typeof rawAmt === 'number' && Number.isFinite(rawAmt) ? Math.round(rawAmt) : null;
-    return { ok: true, action: 'mark_paid', eventId, matchedOrderId, amountCents };
+    return { ok: true, action: 'mark_paid', eventId, matchedOrderId, gatewayRef, amountCents };
   }
 
   if (rail === 'paypal') {
@@ -817,7 +807,7 @@ export function createLiveCommerceServer({
         }
 
         const evt = parseJsonBody(rawBuf);
-        const classified = classifyWebhookEvent(rail, evt, nowSecs);
+        const classified = classifyWebhookEvent(rail, evt);
         if (!classified.ok) {
           state.telemetry.webhooksRejected += 1;
           pushEvent('webhook_rejected', 'POST', pathname, 401, `${rail}: ${classified.error}`);
@@ -848,9 +838,11 @@ export function createLiveCommerceServer({
         }
         recordSeenEvent(dedupKey);
 
-        const ord = classified.matchedOrderId
-          ? state.orders.find((o) => o.id === classified.matchedOrderId)
-          : null;
+        const ord =
+          (classified.matchedOrderId && state.orders.find((o) => o.id === classified.matchedOrderId)) ||
+          (classified.gatewayRef &&
+            state.orders.find((o) => o.rail === rail && o.gatewayRef && o.gatewayRef === classified.gatewayRef)) ||
+          null;
 
         if (!ord) {
           state.telemetry.webhooksVerified += 1;

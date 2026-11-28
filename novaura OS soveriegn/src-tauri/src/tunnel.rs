@@ -14,12 +14,13 @@ pub mod rules;
 use crate::cloud;
 use rules::{
     allowed_payment_gateway_url, classify_tunnel_route, classify_webhook_event, constant_time_eq,
-    decode_chunked_body, escape_html_text, extract_quick_tunnel_url, hex_encode, hmac_sha256,
-    is_safe_header_secret, parse_http_head, validate_custom_public_url, validate_host_header,
-    validate_port, validate_store_slug, validate_tunnel_launch, verify_square_signature_bytes,
-    verify_stripe_signature_bytes, ChunkDecodeState, TunnelMode, TunnelRoute, WebhookEventAction,
-    COMMERCE_STOREFRONT_CSP, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, MAX_STORED_EVENTS,
-    MAX_STORE_HTML_BYTES,
+    decide_mark_paid, decode_chunked_body, escape_html_text, extract_quick_tunnel_url,
+    find_webhook_order, hex_encode, hmac_sha256, is_safe_header_secret, parse_http_head,
+    validate_custom_public_url, validate_host_header, validate_port, validate_store_slug,
+    validate_tunnel_launch, verify_square_signature_bytes, verify_stripe_signature_bytes,
+    ChunkDecodeState, MarkPaidDecision, TunnelMode, TunnelRoute, WebhookEventAction,
+    WebhookOrderRef, COMMERCE_STOREFRONT_CSP, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
+    MAX_STORED_EVENTS, MAX_STORE_HTML_BYTES, PAID_ORDER_STATUS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -233,6 +234,9 @@ pub struct IncomingOrderRecord {
     pub store_id: String,
     pub store_slug: String,
     pub external_payment_id: String,
+    /// The gateway's own id for the hosted checkout we created (Stripe session id, Square order
+    /// id). Verified webhooks that carry only the gateway's id are matched through this.
+    pub gateway_ref: String,
     pub rail: String,
     pub payment_mode: String,
     pub status: String,
@@ -924,12 +928,19 @@ fn curl_payment_post(url: &str, headers: &[(&str, String)], body: &str) -> Resul
     Ok((status, resp_body.to_string()))
 }
 
+/// A hosted checkout created at the payment gateway.
+struct GatewaySession {
+    url: String,
+    /// The gateway's id for this checkout (Stripe session id, Square order id).
+    gateway_ref: String,
+}
+
 fn try_live_gateway_checkout(
     store_slug: &str,
     gateway_creds: &TunnelGatewayCredentials,
     order: &IncomingOrderRecord,
     origin: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<GatewaySession>, String> {
     let success_url = format!("{origin}/checkout/success?order={}", order.id);
     let cancel_url = format!("{origin}/checkout/cancel?order={}", order.id);
 
@@ -989,7 +1000,11 @@ fn try_live_gateway_checkout(
         let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
         if (200..300).contains(&status) {
             if let Some(url) = parsed.get("url").and_then(|v| v.as_str()) {
-                return Ok(Some(url.to_string()));
+                let session_id = parsed.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(Some(GatewaySession {
+                    url: url.to_string(),
+                    gateway_ref: session_id.trim().to_string(),
+                }));
             }
         }
         let msg = parsed
@@ -1054,12 +1069,20 @@ fn try_live_gateway_checkout(
         )?;
         let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
         if (200..300).contains(&status) {
-            if let Some(url) = parsed
-                .get("payment_link")
-                .and_then(|p| p.get("url"))
-                .and_then(|u| u.as_str())
-            {
-                return Ok(Some(url.to_string()));
+            let url = parsed.pointer("/payment_link/url").and_then(|u| u.as_str()).unwrap_or("");
+            // Square's payment webhooks carry Square's order id, not our reference_id, so keep it.
+            // Without it a paid order could never be matched: refuse the checkout before any charge.
+            let square_order_id = parsed
+                .pointer("/payment_link/order_id")
+                .or_else(|| parsed.pointer("/related_resources/orders/0/id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !url.is_empty() && !square_order_id.is_empty() {
+                return Ok(Some(GatewaySession {
+                    url: url.to_string(),
+                    gateway_ref: square_order_id.to_string(),
+                }));
             }
         }
         return Err("Square payment link creation failed.".into());
@@ -1573,6 +1596,7 @@ async fn handle_client_connection(
                     store_id: store.store_id.clone(),
                     store_slug: store.slug.clone(),
                     external_payment_id: String::new(),
+                    gateway_ref: String::new(),
                     rail: rail.clone(),
                     payment_mode: "hosted_review".into(),
                     status: "AWAITING_PAYMENT".into(),
@@ -1638,8 +1662,10 @@ async fn handle_client_connection(
             };
 
             match gateway_attempt {
-                Ok(Some(live_url)) => {
+                Ok(Some(session)) => {
                     order.payment_mode = "live_gateway".into();
+                    order.gateway_ref = session.gateway_ref;
+                    let live_url = session.url;
                     let oid = order.id.clone();
                     {
                         let mut g = data.write().unwrap_or_else(|e| e.into_inner());
@@ -1814,7 +1840,7 @@ async fn handle_client_connection(
                 let evt: serde_json::Value = serde_json::from_slice(&body_bytes)
                     .map_err(|_| (400u16, "Bad Request", "Malformed webhook JSON payload.".to_string()))?;
 
-                let action = match classify_webhook_event(&rail, &evt, now_secs) {
+                let action = match classify_webhook_event(&rail, &evt) {
                     Ok(a) => a,
                     Err(reason) => {
                         g.telemetry.webhooks_rejected += 1;
@@ -1838,6 +1864,7 @@ async fn handle_client_connection(
                     WebhookEventAction::MarkPaid {
                         event_id,
                         matched_order_id,
+                        gateway_ref,
                         amount_cents,
                     } => {
                         let effective_event_id = if event_id.is_empty() {
@@ -1858,28 +1885,32 @@ async fn handle_client_connection(
                         }
                         record_seen_webhook_event(&mut g, dedup_key);
 
-                        if let Some(ord_idx) = g
-                            .orders
-                            .iter()
-                            .position(|o| !matched_order_id.is_empty() && o.id == matched_order_id)
-                        {
-                            // Monotonic guard: NEVER overwrite an order already PAID_WEBHOOK_VERIFIED
-                            if g.orders[ord_idx].status == "PAID_WEBHOOK_VERIFIED" {
-                                return Ok(serde_json::json!({
-                                    "ok": true,
-                                    "verified": true,
-                                    "duplicate": true,
-                                    "rail": rail,
-                                    "eventId": effective_event_id,
-                                }));
-                            }
-                            // Verify paid amount covers authoritative server gross_cents when reported
-                            let expected_gross = g.orders[ord_idx].gross_cents;
-                            if let Some(paid_amt) = amount_cents {
-                                if paid_amt < expected_gross {
-                                    let reason = format!(
-                                        "Paid amount ({paid_amt}) is below authoritative order total ({expected_gross})."
-                                    );
+                        let matched_idx = {
+                            let refs: Vec<WebhookOrderRef<'_>> = g
+                                .orders
+                                .iter()
+                                .map(|o| WebhookOrderRef {
+                                    id: o.id.as_str(),
+                                    rail: o.rail.as_str(),
+                                    gateway_ref: o.gateway_ref.as_str(),
+                                })
+                                .collect();
+                            find_webhook_order(&refs, &rail, &matched_order_id, &gateway_ref)
+                        };
+                        if let Some(ord_idx) = matched_idx {
+                            // Monotonic: an order that is already paid never changes (replays,
+                            // replays after dedup eviction, second events for the same payment).
+                            match decide_mark_paid(&g.orders[ord_idx].status, g.orders[ord_idx].gross_cents, amount_cents) {
+                                MarkPaidDecision::AlreadyPaid => {
+                                    return Ok(serde_json::json!({
+                                        "ok": true,
+                                        "verified": true,
+                                        "duplicate": true,
+                                        "rail": rail,
+                                        "eventId": effective_event_id,
+                                    }));
+                                }
+                                MarkPaidDecision::Underpaid { reason } => {
                                     push_event(&mut g, "webhook_amount_mismatch", "POST", &head.path, 200, format!("{rail}: {reason}"));
                                     return Ok(serde_json::json!({
                                         "ok": true,
@@ -1890,12 +1921,13 @@ async fn handle_client_connection(
                                         "reason": reason,
                                     }));
                                 }
+                                MarkPaidDecision::Apply => {}
                             }
                             {
                                 let ord = &mut g.orders[ord_idx];
                                 ord.external_payment_id = effective_event_id.clone();
                                 ord.payment_mode = "live_gateway".into();
-                                ord.status = "PAID_WEBHOOK_VERIFIED".into();
+                                ord.status = PAID_ORDER_STATUS.into();
                                 ord.settlement_status = "settled".into();
                                 ord.confirmed_via = format!("{rail}_hmac_verified");
                                 ord.synced = false;
