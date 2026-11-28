@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
 import { db } from '../../src/database/sovereignDatabase.js';
 import {
@@ -762,4 +765,37 @@ test('11. M1: QR encoder enforces ISO quiet=4 default, Mask Penalty Rule N3, and
   assert.equal(clamped.truncated, true);
   assert.equal(clamped.byteLength, 240);
   assert.throws(() => encodeQrMatrix(emojiOverload, { strict: true }), RangeError);
+});
+
+// ── Pillar 3 fix wave (2026-11-27 re-verification findings) ───────────────────
+
+const PROJECT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+test('12. I3.3: `node scripts/commerce-live-server.mjs` starts and serves /health from a path with spaces', async () => {
+  assert.ok(PROJECT_DIR.includes(' '), `test must run from a path with spaces (got ${PROJECT_DIR})`);
+  const child = spawn(process.execPath, ['scripts/commerce-live-server.mjs'], {
+    cwd: PROJECT_DIR,
+    env: { ...process.env, PORT: '0', HOST: '127.0.0.1', ADMIN_SYNC_TOKEN: 'tok_direct_run_test' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let out = '';
+  let exited = null;
+  child.stdout.on('data', (d) => { out += d.toString(); });
+  child.stderr.on('data', (d) => { out += d.toString(); });
+  child.on('exit', (code) => { exited = code; });
+  try {
+    let listenUrl = '';
+    for (let i = 0; i < 100 && !listenUrl && exited === null; i++) {
+      const m = out.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+      if (m) listenUrl = m[1];
+      else await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(listenUrl, `server never reported listening (exit=${exited}, output=${JSON.stringify(out)})`);
+    const health = await fetch(`${listenUrl}/health`);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).ok, true);
+  } finally {
+    child.kill();
+  }
 });

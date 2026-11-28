@@ -5,6 +5,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const MAX_PUBLIC_BODY_BYTES = 256 * 1024;
 const MAX_ADMIN_SYNC_BYTES = 2 * 1024 * 1024;
@@ -935,9 +937,22 @@ export function createLiveCommerceServer({
   };
 }
 
-// Run standalone if invoked directly via `node scripts/commerce-live-server.mjs`
-const isDirect = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/'));
-if (isDirect) {
+// Run standalone if invoked directly via `node scripts/commerce-live-server.mjs`.
+// Compare file URLs, not raw paths: the URL form percent-encodes spaces, so a raw-path
+// suffix check never matches from a folder like "novaura OS soveriegn".
+export function isInvokedDirectly(moduleUrl = import.meta.url, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    const invoked = pathToFileURL(path.resolve(argv1)).href;
+    return process.platform === 'win32'
+      ? invoked.toLowerCase() === String(moduleUrl).toLowerCase()
+      : invoked === moduleUrl;
+  } catch {
+    return false;
+  }
+}
+
+if (isInvokedDirectly()) {
   const port = Number(process.env.PORT || 8787);
   const host = process.env.HOST || '127.0.0.1';
   const srv = createLiveCommerceServer({
