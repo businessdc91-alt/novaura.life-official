@@ -8,6 +8,7 @@ import { db } from '../../database/sovereignDatabase.js';
 import {
   evaluateFulfillmentGuardrails,
   computeProportionalRefund,
+  isSandboxTestOrder,
   PLATFORM_PROFIT_FEE_PCT,
 } from './pricingEngine.js';
 import { submitSupplierOrder } from './supplierAdapters.js';
@@ -409,10 +410,33 @@ export async function processOrderThroughGuardrails({
 }
 
 /**
+ * Operator "Verify & Release" of a held order: re-run it through every guardrail as settled and,
+ * if it passes, buy from the supplier. Sandbox test orders took no payment and are refused outright
+ * (C1b) — they are never booked, never sent to a supplier, and the UI never offers Release for them.
+ */
+export async function releaseHeldStoreOrder({ store, order }) {
+  if (!store || !order) throw new Error('Store and order are required to release a held order.');
+  if (isSandboxTestOrder(order)) {
+    throw new Error(`Order ${order.id} is a sandbox test order (no payment was taken) and cannot be released.`);
+  }
+  // Preserve the original externalPaymentId for the audit & idempotency trail.
+  return processOrderThroughGuardrails({
+    store,
+    order: { ...order, confirmedVia: 'operator_manual_verified', settlementStatus: 'settled' },
+    settlementStatus: 'settled',
+    autoSubmitSupplier: true,
+    allowHeldReeval: true,
+  });
+}
+
+/**
  * Refund an order and proportionally reverse the 5% platform net-profit fee.
  */
 export async function refundStoreOrder({ store, order, refundAmountCents }) {
   if (!order) throw new Error('Order is required to issue a refund.');
+  if (isSandboxTestOrder(order)) {
+    throw new Error(`Order ${order.id} is a sandbox test order (no payment was taken); there is nothing to refund.`);
+  }
   if (order.status === 'REFUNDED') {
     throw new Error(`Order ${order.id} has already been refunded.`);
   }

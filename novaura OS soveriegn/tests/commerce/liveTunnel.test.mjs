@@ -14,6 +14,7 @@ import {
   listLedgerEntries,
   processOrderThroughGuardrails,
   refundStoreOrder,
+  releaseHeldStoreOrder,
 } from '../../src/services/commerce/commerceStoreService.js';
 import {
   buildTunnelStorePayload,
@@ -520,7 +521,7 @@ test('6. P3-C2: Sandbox test order is unconditionally HELD under instant_float a
     const orders = await listStoreOrders(store.id);
     const ledger = await listLedgerEntries(store.id);
     assert.equal(orders.length, 1);
-    assert.equal(orders[0].status, 'HOLD_AWAITING_SETTLEMENT');
+    assert.equal(orders[0].status, 'HOLD_SANDBOX_TEST');
     assert.equal(ledger.length, 0, 'Unpaid sandbox order MUST NEVER write sale_gross or 5% fee ledger rows!');
 
     // Even direct guardrail check with instant_float + settled on local_sandbox_hmac MUST STILL HOLD
@@ -530,10 +531,10 @@ test('6. P3-C2: Sandbox test order is unconditionally HELD under instant_float a
       settlementStatus: 'settled',
     });
     assert.equal(directHold.approved, false);
-    assert.equal(directHold.status, 'HOLD_AWAITING_SETTLEMENT');
+    assert.equal(directHold.status, 'HOLD_SANDBOX_TEST');
 
     // Refunding an unpaid HOLD_* order MUST throw!
-    await assert.rejects(() => refundStoreOrder({ store, order: orders[0] }), /Cannot refund held/i);
+    await assert.rejects(() => refundStoreOrder({ store, order: orders[0] }), /sandbox test order|Cannot refund held/i);
   } finally {
     await srv.stop();
     restoreDb();
@@ -935,5 +936,72 @@ test('14. I4: public routes send no CORS grants; cross-site JSON POSTs are refus
     assert.equal(pulse.pendingOrders.length, 0, 'nothing was confirmed cross-site');
   } finally {
     await ctx.stop();
+  }
+});
+
+test('15. C1b: a no-charge sandbox order can never be released, booked as a sale, or sent to a supplier', async () => {
+  const restoreDb = patchCommerceDb();
+  try {
+    const store = await saveStore(createBlankStore({ name: 'Release Guard Store', fundingMode: 'instant_float' }));
+    const sandboxIncoming = {
+      id: 'ord_live_sbx_release_1',
+      storeId: store.id,
+      storeSlug: store.slug,
+      externalPaymentId: 'sandbox_ord_live_sbx_release_1',
+      rail: 'stripe',
+      paymentMode: 'local_sandbox_test',
+      status: 'HOLD_SANDBOX_TEST',
+      settlementStatus: 'pending',
+      confirmedVia: 'local_sandbox_hmac',
+      subtotalCents: 2499,
+      shippingCollectedCents: 499,
+      supplierCostCents: 900,
+      supplierShippingCents: 250,
+      shipping: TEST_SHIPPING,
+      // A real supplier id: if anything tried to buy, it would fail with FAILED_SUPPLIER_ERROR (no creds).
+      items: [{ id: 'p1', sku: 'T-1', title: 'Studio Tee', quantity: 1, unitRetailCents: 2499, supplier: 'printful' }],
+    };
+    await syncIncomingTunnelOrders({ store, pendingOrders: [sandboxIncoming] });
+    let [held] = await listStoreOrders(store.id);
+    assert.equal(held.status, 'HOLD_SANDBOX_TEST');
+    assert.equal(held.paymentMode, 'local_sandbox_test');
+
+    // The guard is keyed on paymentMode: relabelling confirmedVia/settlement (what "Verify & Release" did) changes nothing.
+    const relabelled = { ...held, confirmedVia: 'operator_manual_verified', settlementStatus: 'settled' };
+    const verdict = evaluateFulfillmentGuardrails({ order: relabelled, fundingMode: 'instant_float', settlementStatus: 'settled' });
+    assert.equal(verdict.approved, false);
+    assert.equal(verdict.status, 'HOLD_SANDBOX_TEST');
+
+    // The exact call the old Release button made must still hold the order and write nothing.
+    const forced = await processOrderThroughGuardrails({
+      store,
+      order: relabelled,
+      settlementStatus: 'settled',
+      autoSubmitSupplier: true,
+      allowHeldReeval: true,
+    });
+    assert.equal(forced.order.status, 'HOLD_SANDBOX_TEST');
+    assert.equal(forced.ledgerEntries.length, 0);
+
+    // The release action itself refuses sandbox orders outright.
+    await assert.rejects(() => releaseHeldStoreOrder({ store, order: held }), /sandbox/i);
+    [held] = await listStoreOrders(store.id);
+    assert.equal(held.status, 'HOLD_SANDBOX_TEST', 'never PAID_READY_TO_FULFILL / ORDERED_WITH_SUPPLIER / FAILED_SUPPLIER_ERROR');
+    assert.ok(!held.supplierOrderId);
+    assert.equal((await listLedgerEntries(store.id)).length, 0, 'no sale_gross / fee / supplier rows');
+    await assert.rejects(() => refundStoreOrder({ store, order: held }), /sandbox|held/i);
+
+    // A real held order (e.g. bad address on a verified payment) can still be released by the operator.
+    const realHeld = await processOrderThroughGuardrails({
+      store,
+      order: { ...sandboxIncoming, id: 'ord_live_real_hold_1', externalPaymentId: 'evt_real_1', paymentMode: 'live_gateway', confirmedVia: 'stripe_hmac_verified', settlementStatus: 'settled', items: [{ ...sandboxIncoming.items[0], supplier: 'unlinked' }], shipping: { ...TEST_SHIPPING, country: '' } },
+      settlementStatus: 'settled',
+      autoSubmitSupplier: false,
+    });
+    assert.equal(realHeld.order.status, 'HOLD_ADDRESS_INVALID');
+    const released = await releaseHeldStoreOrder({ store, order: { ...realHeld.order, shipping: TEST_SHIPPING } });
+    assert.equal(released.order.status, 'PAID_READY_TO_FULFILL');
+  } finally {
+    restoreDb();
   }
 });

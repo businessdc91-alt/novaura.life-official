@@ -37,6 +37,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 
 const MAX_STORED_ORDERS: usize = 2000;
+/// Status of a sandbox test order (no payment taken). Mirrors `SANDBOX_HOLD_STATUS` in pricingEngine.js.
+const SANDBOX_HOLD_STATUS: &str = "HOLD_SANDBOX_TEST";
 const MAX_SEEN_WEBHOOK_EVENTS: usize = 2000;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
 const MAX_CONCURRENT_GATEWAY_CALLS: usize = 16;
@@ -1144,7 +1146,7 @@ fn render_checkout_review_page(
     let confirm_block = if allow_local_confirm {
         format!(
             r#"<button id="confirm-btn" class="btn" type="button">Confirm Sandbox Test Order (No Card Charged)</button>
-<div id="msg" class="note">Local sandbox test mode: order will be queued inside Sovereign Commerce Studio under <strong>HOLD_AWAITING_SETTLEMENT</strong> for operator review — no real payment is claimed.</div>
+<div id="msg" class="note">Sandbox test checkout: no card is charged and no payment is taken. The store receives this as a test order, separate from real orders; it is never shipped.</div>
 <script>
 document.getElementById('confirm-btn').onclick = async () => {{
   const btn = document.getElementById('confirm-btn');
@@ -1786,7 +1788,7 @@ async fn handle_client_connection(
                         {
                             let ord = &mut g.orders[ord_idx];
                             ord.payment_mode = "local_sandbox_test".into();
-                            ord.status = "HOLD_AWAITING_SETTLEMENT".into();
+                            ord.status = SANDBOX_HOLD_STATUS.into();
                             ord.settlement_status = "pending".into();
                             ord.confirmed_via = "local_sandbox_hmac".into();
                             ord.external_payment_id = format!("sandbox_{order_id}");
@@ -1802,7 +1804,7 @@ async fn handle_client_connection(
             };
             match result {
                 Ok(oid) => {
-                    let resp = serde_json::json!({ "ok": true, "orderId": oid, "status": "HOLD_AWAITING_SETTLEMENT" }).to_string();
+                    let resp = serde_json::json!({ "ok": true, "orderId": oid, "status": SANDBOX_HOLD_STATUS }).to_string();
                     write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
                 Err((code, reason, msg)) => {

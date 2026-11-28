@@ -19,6 +19,7 @@ import {
   savePaymentRailSettings,
   saveStore,
 } from './commerceStoreService.js';
+import { isSandboxTestOrder } from './pricingEngine.js';
 import { getSecurityPolicy } from '../security/complianceService.js';
 import { qrMatrixToSvgDataUrl, drawQrOnCanvas } from '../print/qrEncoder.js';
 
@@ -538,8 +539,9 @@ export async function syncIncomingTunnelOrders({
 
     inFlightOrderIds.add(incoming.id);
     try {
-      const isSandboxOrder =
-        incoming.paymentMode === 'local_sandbox_test' || incoming.confirmedVia === 'local_sandbox_hmac';
+      // C1b: a sandbox test order took no payment; it is saved held (never settled, never sent to
+      // a supplier) and the guardrails key on its paymentMode, so nothing downstream can book it.
+      const isSandboxOrder = isSandboxTestOrder(incoming);
       const isVerifiedSettled =
         !isSandboxOrder &&
         incoming.status === 'PAID_WEBHOOK_VERIFIED' &&
@@ -577,7 +579,7 @@ export async function syncIncomingTunnelOrders({
         store: targetStore,
         order: normalizedOrder,
         settlementStatus: isVerifiedSettled ? 'settled' : 'pending',
-        autoSubmitSupplier: isVerifiedSettled,
+        autoSubmitSupplier: isVerifiedSettled && !isSandboxOrder,
       });
       committed.push(result.order);
       syncedIds.push(incoming.id);

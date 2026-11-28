@@ -14,6 +14,8 @@ const STRIPE_TOLERANCE_SECS = 300;
 const MAX_EVENTS = 200;
 const MAX_STORED_ORDERS = 2000;
 const MAX_SEEN_WEBHOOK_EVENTS = 2000;
+// Status of a sandbox test order (no payment taken); mirrors pricingEngine.js SANDBOX_HOLD_STATUS.
+const SANDBOX_HOLD_STATUS = 'HOLD_SANDBOX_TEST';
 
 const STOREFRONT_CSP =
   "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
@@ -66,7 +68,8 @@ function originAuthority(raw) {
   } else {
     return null;
   }
-  if (!rest || /[/@\s\\?#"'<>]/.test(rest) || /[\u0000-\u001f]/.test(rest)) return null;
+  // The strict authority regex below also rules out control characters.
+  if (!rest || /[/@\s\\?#"'<>]/.test(rest)) return null;
   const m = rest.match(/^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::(\d{1,5}))?$/);
   if (!m) return null;
   const [, hostPart, port] = m;
@@ -298,7 +301,7 @@ function renderCheckoutReviewHtml(storeName, order, token, allowLocalConfirm) {
 
   const confirmBlock = allowLocalConfirm
     ? `<button id="confirm-btn" data-testid="confirm-sandbox-order-btn" class="btn" type="button">Confirm Sandbox Test Order (No Card Charged)</button>
-<div id="msg" class="note">Local sandbox test mode: order queues in Sovereign Commerce Studio under <strong>HOLD_AWAITING_SETTLEMENT</strong> — no real charge is claimed.</div>
+<div id="msg" class="note">Sandbox test checkout: no card is charged and no payment is taken. The store receives this as a test order, separate from real orders; it is never shipped.</div>
 <script>
 document.getElementById('confirm-btn').onclick = async () => {
   const btn = document.getElementById('confirm-btn');
@@ -815,13 +818,13 @@ export function createLiveCommerceServer({
           );
         }
         ord.paymentMode = 'local_sandbox_test';
-        ord.status = 'HOLD_AWAITING_SETTLEMENT';
+        ord.status = SANDBOX_HOLD_STATUS;
         ord.settlementStatus = 'pending';
         ord.confirmedVia = 'local_sandbox_hmac';
         ord.externalPaymentId = `sandbox_${ord.id}`;
         ord.synced = false;
         state.telemetry.ordersCaptured += 1;
-        pushEvent('order_sandbox', 'POST', pathname, 200, `Sandbox order ${ord.id} queued (HOLD_AWAITING_SETTLEMENT)`);
+        pushEvent('order_sandbox', 'POST', pathname, 200, `Sandbox test order ${ord.id} recorded (no payment)`);
         return sendJson(res, 200, { ok: true, orderId: ord.id, status: ord.status }, corsHeaders);
       }
 

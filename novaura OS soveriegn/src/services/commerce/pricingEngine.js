@@ -5,6 +5,22 @@
 
 export const PLATFORM_PROFIT_FEE_PCT = 5;
 
+/** Payment mode the live storefront server sets on a "Confirm Sandbox Test Order (No Card Charged)". */
+export const SANDBOX_PAYMENT_MODE = 'local_sandbox_test';
+/** Status of a sandbox test order everywhere (server queue and Dexie). It never changes. */
+export const SANDBOX_HOLD_STATUS = 'HOLD_SANDBOX_TEST';
+
+/**
+ * A sandbox test order took no payment. It is keyed on `paymentMode` (set by the server when the
+ * buyer confirms the sandbox review page), never on `confirmedVia` or `settlementStatus`, which an
+ * operator action can rewrite. `confirmedVia === 'local_sandbox_hmac'` only ever adds to it.
+ */
+export function isSandboxTestOrder(order) {
+  return Boolean(
+    order && (order.paymentMode === SANDBOX_PAYMENT_MODE || order.confirmedVia === 'local_sandbox_hmac')
+  );
+}
+
 export const GATEWAY_FEE_PROFILES = Object.freeze({
   square: {
     id: 'square',
@@ -218,6 +234,16 @@ export function evaluateFulfillmentGuardrails({
     };
   }
 
+  // C1b: a sandbox test order took no payment. Whatever settlement status or confirmation label it
+  // carries, it is never approved, so it never books a sale, fee or supplier row and never buys stock.
+  if (isSandboxTestOrder(order)) {
+    return {
+      approved: false,
+      status: SANDBOX_HOLD_STATUS,
+      reason: 'Sandbox test order — no payment was taken. It cannot be released, booked as a sale or sent to a supplier.',
+    };
+  }
+
   if (order.riskLevel === 'elevated' || order.riskLevel === 'highest') {
     return {
       approved: false,
@@ -231,17 +257,6 @@ export function evaluateFulfillmentGuardrails({
       approved: false,
       status: 'HOLD_ADDRESS_INVALID',
       reason: 'Customer shipping address is incomplete or missing 2-letter ISO country code.',
-    };
-  }
-
-  const isSandboxOrder =
-    order.paymentMode === 'local_sandbox_test' || order.confirmedVia === 'local_sandbox_hmac';
-  const effectiveSettlement = order.settlementStatus || settlementStatus;
-  if (isSandboxOrder && !(effectiveSettlement === 'settled' && order.confirmedVia !== 'local_sandbox_hmac')) {
-    return {
-      approved: false,
-      status: 'HOLD_AWAITING_SETTLEMENT',
-      reason: 'Sandbox test order held for operator review — no real payment was settled.',
     };
   }
 

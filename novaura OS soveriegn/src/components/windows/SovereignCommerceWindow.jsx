@@ -18,7 +18,7 @@ import {
   saveCampaign,
   getPaymentRailSettings,
   savePaymentRailSettings,
-  processOrderThroughGuardrails,
+  releaseHeldStoreOrder,
   refundStoreOrder,
 } from '../../services/commerce/commerceStoreService.js';
 import {
@@ -400,18 +400,9 @@ export default function SovereignCommerceWindow() {
 
   const handleReleaseOrder = async (order) => {
     if (!activeStore) return;
-    // P3-H8: Preserve original externalPaymentId for audit & idempotency trail while explicitly approving held release
-    await processOrderThroughGuardrails({
-      store: activeStore,
-      order: {
-        ...order,
-        confirmedVia: 'operator_manual_verified',
-        settlementStatus: 'settled',
-      },
-      settlementStatus: 'settled',
-      autoSubmitSupplier: true,
-      allowHeldReeval: true,
-    });
+    // C1b: releaseHeldStoreOrder refuses sandbox test orders (no payment was taken) before any
+    // re-evaluation, supplier purchase or ledger write. It keeps the original externalPaymentId.
+    await releaseHeldStoreOrder({ store: activeStore, order });
     await reloadAll(resolvedStoreId);
   };
 
