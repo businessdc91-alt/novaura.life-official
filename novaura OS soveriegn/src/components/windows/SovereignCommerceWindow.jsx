@@ -83,7 +83,7 @@ export default function SovereignCommerceWindow() {
   const syncDebounceTimerRef = useRef(null);
   const syncSeqRef = useRef(0);
   const tunnelOptsRef = useRef({
-    allowLocalTestCheckout: getTunnelPreferences().allowLocalTestCheckout ?? true,
+    allowLocalTestCheckout: getTunnelPreferences().allowLocalTestCheckout ?? false,
     webhookSecrets: {},
     gatewayCreds: {},
     companionUrl: getTunnelPreferences().companionUrl || '',

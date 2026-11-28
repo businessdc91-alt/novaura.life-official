@@ -23,7 +23,8 @@ import { isSandboxTestOrder } from './pricingEngine.js';
 import { getSecurityPolicy } from '../security/complianceService.js';
 import { qrMatrixToSvgDataUrl, drawQrOnCanvas } from '../print/qrEncoder.js';
 
-const TUNNEL_PREFS_KEY = 'novaura_commerce_tunnel_prefs_v1';
+const TUNNEL_PREFS_KEY = 'novaura_commerce_tunnel_prefs_v2';
+const LEGACY_TUNNEL_PREFS_KEY = 'novaura_commerce_tunnel_prefs_v1';
 const inFlightOrderIds = new Set();
 
 const EXTERNAL_TUNNEL_MODES = new Set([
@@ -35,12 +36,18 @@ const EXTERNAL_TUNNEL_MODES = new Set([
   'cloudflare_named',
 ]);
 
-export function normalizeTunnelMode(mode = 'quick') {
-  const m = String(mode || 'quick').trim().toLowerCase();
+export function normalizeTunnelMode(mode = 'local') {
+  const m = String(mode || 'local').trim().toLowerCase();
   if (m === 'quick_cloudflare' || m === 'cloudflare_quick') return 'quick';
   if (m === 'named_cloudflare' || m === 'cloudflare_named') return 'named';
   if (m === 'local_only' || m === 'lan') return 'local';
   return m;
+}
+
+/** Cloudflare Quick / Named: third-party relays that make the storefront public. */
+export function isPublicTunnelMode(mode) {
+  const raw = String(mode || '').trim().toLowerCase();
+  return EXTERNAL_TUNNEL_MODES.has(raw) || EXTERNAL_TUNNEL_MODES.has(normalizeTunnelMode(raw));
 }
 
 export function isLocalOrLanUrl(rawUrl) {
@@ -126,37 +133,48 @@ async function tauriInvoke(cmd, args = {}) {
   return mod.invoke(cmd, args);
 }
 
+/**
+ * Fresh-profile defaults (I1): Local mode (loopback only), LAN exposure OFF, sandbox checkout OFF.
+ * Cloudflare Quick/Named are third-party relays and strictly opt-in.
+ */
+export const DEFAULT_TUNNEL_PREFS = Object.freeze({
+  mode: 'local',
+  allowLan: false,
+  port: 0,
+  allowLocalTestCheckout: false,
+  companionUrl: '',
+  customPublicUrl: '',
+});
+
+/**
+ * Prefs saved under the v1 key carried the old unsafe defaults (quick + LAN + sandbox) for every
+ * profile that ever touched a setting, so only the harmless fields are carried over from it.
+ */
+function readLegacyTunnelPrefs() {
+  try {
+    const raw = localStorage.getItem(LEGACY_TUNNEL_PREFS_KEY);
+    if (!raw) return {};
+    const old = JSON.parse(raw) || {};
+    const carried = {};
+    if (Number.isInteger(old.port) && old.port >= 0 && old.port <= 65535) carried.port = old.port;
+    if (typeof old.companionUrl === 'string') carried.companionUrl = old.companionUrl;
+    if (typeof old.customPublicUrl === 'string') carried.customPublicUrl = old.customPublicUrl;
+    return carried;
+  } catch {
+    return {};
+  }
+}
+
 export function getTunnelPreferences() {
   if (typeof localStorage === 'undefined') {
-    return {
-      mode: 'quick',
-      allowLan: true,
-      port: 0,
-      allowLocalTestCheckout: true,
-      companionUrl: '',
-      customPublicUrl: '',
-    };
+    return { ...DEFAULT_TUNNEL_PREFS };
   }
   try {
     const raw = localStorage.getItem(TUNNEL_PREFS_KEY);
-    return {
-      mode: 'quick',
-      allowLan: true,
-      port: 0,
-      allowLocalTestCheckout: true,
-      companionUrl: '',
-      customPublicUrl: '',
-      ...(raw ? JSON.parse(raw) : {}),
-    };
+    const saved = raw ? JSON.parse(raw) : readLegacyTunnelPrefs();
+    return { ...DEFAULT_TUNNEL_PREFS, ...(saved && typeof saved === 'object' ? saved : {}) };
   } catch {
-    return {
-      mode: 'quick',
-      allowLan: true,
-      port: 0,
-      allowLocalTestCheckout: true,
-      companionUrl: '',
-      customPublicUrl: '',
-    };
+    return { ...DEFAULT_TUNNEL_PREFS };
   }
 }
 
@@ -168,6 +186,14 @@ export function saveTunnelPreferences(patch) {
     } catch {}
   }
   return next;
+}
+
+/**
+ * Sandbox test checkout (no charge) is for local testing only. It is refused whenever the
+ * storefront is public: Cloudflare Quick/Named, or an own public HTTPS address in Local mode.
+ */
+export function isSandboxCheckoutAllowed({ mode = 'local', customPublicUrl = '' } = {}) {
+  return !isPublicTunnelMode(mode) && !String(customPublicUrl || '').trim();
 }
 
 /**
@@ -264,12 +290,12 @@ export async function detectTunnelEnvironment() {
 export async function startCommerceTunnel({
   store,
   products = [],
-  mode = 'quick',
+  mode = DEFAULT_TUNNEL_PREFS.mode,
   port = 0,
-  allowLan = true,
+  allowLan = DEFAULT_TUNNEL_PREFS.allowLan,
   namedToken = '',
   customPublicUrl = '',
-  allowLocalTestCheckout = true,
+  allowLocalTestCheckout = DEFAULT_TUNNEL_PREFS.allowLocalTestCheckout,
   webhookSecrets = {},
   gatewayCreds = {},
   companionUrl = '',
@@ -277,7 +303,7 @@ export async function startCommerceTunnel({
   clearSecrets = false,
 } = {}) {
   const policy = getSecurityPolicy();
-  const rawModeLower = String(mode || 'quick').trim().toLowerCase();
+  const rawModeLower = String(mode || 'local').trim().toLowerCase();
   const normalizedMode = normalizeTunnelMode(rawModeLower);
   const isExternalMode =
     EXTERNAL_TUNNEL_MODES.has(rawModeLower) || EXTERNAL_TUNNEL_MODES.has(normalizedMode);
@@ -292,6 +318,21 @@ export async function startCommerceTunnel({
   }
   if (customPublicUrl && !isSafeCustomPublicUrl(customPublicUrl)) {
     throw new Error('Custom public URL must be a valid https:// origin (e.g. https://shop.yourdomain.com).');
+  }
+  // Same rules as tunnel_rules.rs validate_public_origin_for_mode / validate_sandbox_checkout.
+  const cleanPublicUrl = String(customPublicUrl || '').trim().replace(/\/+$/, '');
+  if (normalizedMode === 'quick' && cleanPublicUrl) {
+    throw new Error(
+      'Cloudflare Quick Tunnel makes its own random address. Clear "Your own public HTTPS address", or use Local mode (your own server) or Named mode.'
+    );
+  }
+  if (normalizedMode === 'named' && !cleanPublicUrl) {
+    throw new Error('A Cloudflare Named Tunnel needs its public HTTPS address (the hostname you routed to the tunnel).');
+  }
+  if (allowLocalTestCheckout && !isSandboxCheckoutAllowed({ mode: normalizedMode, customPublicUrl: cleanPublicUrl })) {
+    throw new Error(
+      'Sandbox test checkout is only available in Local mode without a public address. Turn it off before going public.'
+    );
   }
 
   const storePayload = buildTunnelStorePayload({
@@ -310,7 +351,7 @@ export async function startCommerceTunnel({
         port: Number(port) || 0,
         allowLan: Boolean(allowLan),
         namedToken: namedToken ? String(namedToken).trim() : null,
-        customPublicUrl: customPublicUrl ? String(customPublicUrl).trim().replace(/\/+$/, '') : null,
+        customPublicUrl: cleanPublicUrl || null,
         store: storePayload,
       },
     });
@@ -357,7 +398,7 @@ export async function startCommerceTunnel({
 export async function syncStoreToRunningTunnel({
   store,
   products = [],
-  allowLocalTestCheckout = true,
+  allowLocalTestCheckout = DEFAULT_TUNNEL_PREFS.allowLocalTestCheckout,
   webhookSecrets = {},
   gatewayCreds = {},
   companionUrl = '',
@@ -606,7 +647,7 @@ export function buildMobileQrTargets(status, storeSlug = '') {
     const url = `${String(status.publicUrl).replace(/\/+$/, '')}/s/${slug}`;
     targets.push({
       id: 'public_https',
-      label: 'Public HTTPS Tunnel (Any Phone / 5G)',
+      label: status.publicUrlSource === 'self_hosted' ? 'Public HTTPS — your own server (Any Phone / 5G)' : 'Public HTTPS via Cloudflare relay (Any Phone / 5G)',
       badge: 'HTTPS LIVE',
       url,
       fullUrl: `${String(status.publicUrl).replace(/\/+$/, '')}/${slug}/storefront/merchandise`,

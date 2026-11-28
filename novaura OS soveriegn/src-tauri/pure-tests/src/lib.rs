@@ -379,6 +379,51 @@ mod tunnel_fix_wave_tests {
         // A hostile Host header can't make a hostile Origin look same-origin through injection.
         assert!(!is_allowed_request_origin(Some("http://1.2.3.4"), Some("1.2.3.4\r\nX: 1"), &own));
     }
+
+    #[test]
+    fn i1_sandbox_checkout_is_refused_whenever_the_storefront_is_public() {
+        use TunnelMode::*;
+        // Local, no public address: sandbox may be switched on (it is OFF by default in the UI).
+        assert!(validate_sandbox_checkout(LocalOnly, "", true).is_ok());
+        assert!(validate_sandbox_checkout(LocalOnly, "", false).is_ok());
+        // Cloudflare Quick / Named (third-party relays) or an own public HTTPS address: refused.
+        assert!(validate_sandbox_checkout(QuickCloudflare, "", true).is_err());
+        assert!(validate_sandbox_checkout(NamedCloudflare, "https://shop.example.com", true).is_err());
+        assert!(validate_sandbox_checkout(LocalOnly, "https://shop.my-own-vps.example", true).is_err());
+        // Sandbox off is always fine.
+        assert!(validate_sandbox_checkout(QuickCloudflare, "", false).is_ok());
+        // Runtime gate used by confirm-local.
+        assert!(sandbox_checkout_permitted(LocalOnly, "", true));
+        assert!(!sandbox_checkout_permitted(LocalOnly, "", false));
+        assert!(!sandbox_checkout_permitted(QuickCloudflare, "", true));
+        assert!(!sandbox_checkout_permitted(LocalOnly, "https://shop.my-own-vps.example", true));
+    }
+
+    #[test]
+    fn n3_own_public_url_is_honoured_in_local_mode_and_modes_get_their_public_origin() {
+        use TunnelMode::*;
+        // Local mode with the merchant's own HTTPS server / VPS: always advertised (no cloudflared).
+        assert_eq!(validate_public_origin_for_mode(LocalOnly, "https://Shop.My-Own-VPS.example/").unwrap(), "https://shop.my-own-vps.example");
+        assert_eq!(validate_public_origin_for_mode(LocalOnly, "").unwrap(), "");
+        assert_eq!(effective_public_origin(LocalOnly, "https://shop.my-own-vps.example", false), "https://shop.my-own-vps.example");
+        assert_eq!(public_url_source(LocalOnly, "https://shop.my-own-vps.example"), "self_hosted");
+        // Named tunnel: its public address is required and live only while cloudflared runs.
+        assert!(validate_public_origin_for_mode(NamedCloudflare, "").is_err());
+        assert_eq!(validate_public_origin_for_mode(NamedCloudflare, "https://shop.example.com").unwrap(), "https://shop.example.com");
+        assert_eq!(effective_public_origin(NamedCloudflare, "https://shop.example.com", true), "https://shop.example.com");
+        assert_eq!(effective_public_origin(NamedCloudflare, "https://shop.example.com", false), "");
+        assert_eq!(public_url_source(NamedCloudflare, "https://shop.example.com"), "cloudflare_named");
+        // Quick tunnel: makes its own random address, so an own address is refused, not silently ignored.
+        assert!(validate_public_origin_for_mode(QuickCloudflare, "https://shop.example.com").is_err());
+        assert_eq!(validate_public_origin_for_mode(QuickCloudflare, "").unwrap(), "");
+        assert_eq!(effective_public_origin(QuickCloudflare, "https://a-b.trycloudflare.com", true), "https://a-b.trycloudflare.com");
+        assert_eq!(effective_public_origin(QuickCloudflare, "https://a-b.trycloudflare.com", false), "");
+        assert_eq!(public_url_source(QuickCloudflare, ""), "");
+        // Unsafe addresses are still refused in every mode.
+        for bad in ["http://shop.example.com", "javascript:alert(1)", "https://evil.com/x?y=1"] {
+            assert!(validate_public_origin_for_mode(LocalOnly, bad).is_err(), "{bad}");
+        }
+    }
 }
 
 #[cfg(test)]

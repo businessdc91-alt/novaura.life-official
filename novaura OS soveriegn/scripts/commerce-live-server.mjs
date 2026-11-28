@@ -442,6 +442,8 @@ export function createLiveCommerceServer({
     return { Vary: 'Origin' };
   };
 
+  const sandboxForbidden = () => Boolean(String(publicUrl || '').trim());
+
   const ownOrigins = () => {
     const list = [`http://127.0.0.1:${boundPort}`, `http://localhost:${boundPort}`, `http://[::1]:${boundPort}`];
     if (host === '0.0.0.0' && lanIp) list.push(`http://${lanIp}:${boundPort}`);
@@ -503,7 +505,9 @@ export function createLiveCommerceServer({
     const base = pub || lanUrl || localUrl;
     return {
       running: state.running,
-      mode: !state.running ? 'stopped' : pub ? 'quick_cloudflare' : lanUrl ? 'lan' : 'local',
+      mode: !state.running ? 'stopped' : lanUrl ? 'lan' : 'local',
+      // The companion's PUBLIC_URL is the operator's own HTTPS server in front of it (never a relay).
+      publicUrlSource: pub ? 'self_hosted' : '',
       port: boundPort,
       bindHost: host,
       activeSlug: slug,
@@ -578,6 +582,10 @@ export function createLiveCommerceServer({
         const slug = String(payload.slug || '').trim().toLowerCase();
         if (!/^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]?$/.test(slug)) {
           return sendJson(res, 400, { error: 'Invalid store slug' }, corsHeaders);
+        }
+        // I1: sandbox test checkout (no charge) is for local testing only — never on a public storefront.
+        if (payload.allowLocalTestCheckout && sandboxForbidden()) {
+          return sendJson(res, 400, { error: 'Sandbox test checkout is only available without a public address. Turn it off before going public.' }, corsHeaders);
         }
         const prev = state.stores.get(slug);
         const clearSecrets = Boolean(payload.clearSecrets);
@@ -800,7 +808,7 @@ export function createLiveCommerceServer({
       if (method === 'POST' && mConfirm) {
         assertSameOriginJsonPost(req);
         const store = state.stores.get(mConfirm[1]);
-        if (!store?.allowLocalTestCheckout) {
+        if (!store?.allowLocalTestCheckout || sandboxForbidden()) {
           return sendJson(res, 403, { error: 'Local sandbox test confirmation is disabled.' }, corsHeaders);
         }
         const body = parseJsonBody(await readRawBodyBuffer(req, MAX_PUBLIC_BODY_BYTES));

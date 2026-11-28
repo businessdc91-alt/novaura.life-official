@@ -171,6 +171,75 @@ pub fn validate_tunnel_launch(
     }
 }
 
+impl TunnelMode {
+    /// Cloudflare Quick / Named: third-party relays that make the storefront public.
+    pub fn is_public_relay(self) -> bool {
+        !matches!(self, TunnelMode::LocalOnly)
+    }
+}
+
+/// Validate the operator's own public HTTPS address against the launch mode (N3):
+/// - Local: optional; when set (the merchant's own HTTPS server / VPS reverse proxy) it is the
+///   public origin advertised for the storefront, QR codes and webhooks, with no cloudflared.
+/// - Named: required — it is the hostname routed to the named tunnel.
+/// - Quick: refused — a quick tunnel makes its own random address, and silently ignoring an own
+///   address would advertise the wrong one.
+pub fn validate_public_origin_for_mode(mode: TunnelMode, raw_custom_url: &str) -> Result<String, String> {
+    let url = validate_custom_public_url(raw_custom_url)?;
+    match mode {
+        TunnelMode::QuickCloudflare if !url.is_empty() => Err(
+            "Cloudflare Quick Tunnel makes its own random address. Clear \"Your own public HTTPS address\", or use Local mode (your own server) or Named mode."
+                .into(),
+        ),
+        TunnelMode::NamedCloudflare if url.is_empty() => Err(
+            "A Cloudflare Named Tunnel needs its public HTTPS address (the hostname you routed to the tunnel).".into(),
+        ),
+        _ => Ok(url),
+    }
+}
+
+/// Sandbox test checkout (no charge) is for local testing only (I1): refused outright whenever the
+/// storefront is public — a Cloudflare relay, or an own public HTTPS address in Local mode.
+pub fn validate_sandbox_checkout(mode: TunnelMode, public_url: &str, allow_sandbox: bool) -> Result<(), String> {
+    if allow_sandbox && (mode.is_public_relay() || !public_url.trim().is_empty()) {
+        return Err(
+            "Sandbox test checkout is only available in Local mode without a public address. Turn it off before going public."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Runtime gate for `confirm-local`: the store must allow it AND the server must not be public.
+pub fn sandbox_checkout_permitted(mode: TunnelMode, public_url: &str, store_allows: bool) -> bool {
+    store_allows && validate_sandbox_checkout(mode, public_url, true).is_ok()
+}
+
+/// The public origin to advertise (N3). In Local mode an own HTTPS address is always live (the
+/// merchant's server fronts this one); a Cloudflare address only while cloudflared runs.
+pub fn effective_public_origin(mode: TunnelMode, stored_public_url: &str, cloudflared_running: bool) -> String {
+    if stored_public_url.is_empty() {
+        return String::new();
+    }
+    match mode {
+        TunnelMode::LocalOnly => stored_public_url.to_string(),
+        _ if cloudflared_running => stored_public_url.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Who carries public traffic, for the UI's labels: the merchant's own server, or Cloudflare.
+pub fn public_url_source(mode: TunnelMode, effective_public_url: &str) -> &'static str {
+    if effective_public_url.is_empty() {
+        return "";
+    }
+    match mode {
+        TunnelMode::LocalOnly => "self_hosted",
+        TunnelMode::QuickCloudflare => "cloudflare_quick",
+        TunnelMode::NamedCloudflare => "cloudflare_named",
+    }
+}
+
 /// Strictly extract a `https://<label>.trycloudflare.com` quick-tunnel origin from cloudflared output.
 /// Rejects arbitrary URLs, spoofed suffixes (`.trycloudflare.com.evil.com`), quotes, or paths.
 pub fn extract_quick_tunnel_url(line: &str) -> Option<String> {

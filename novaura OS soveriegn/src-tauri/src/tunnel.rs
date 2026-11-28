@@ -17,7 +17,8 @@ use rules::{
     decide_mark_paid, decode_chunked_body, escape_html_text, extract_quick_tunnel_url,
     find_webhook_order, hex_encode, hmac_sha256, is_allowed_request_origin, is_json_content_type,
     is_safe_header_secret, parse_http_head,
-    validate_custom_public_url, validate_host_header, validate_port, validate_store_slug,
+    effective_public_origin, public_url_source, sandbox_checkout_permitted, validate_host_header,
+    validate_port, validate_public_origin_for_mode, validate_sandbox_checkout, validate_store_slug,
     validate_tunnel_launch, verify_square_signature_bytes, verify_stripe_signature_bytes,
     ChunkDecodeState, MarkPaidDecision, TunnelMode, TunnelRoute, WebhookEventAction,
     WebhookOrderRef, COMMERCE_STOREFRONT_CSP, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
@@ -292,6 +293,8 @@ pub struct TunnelStatusResponse {
     pub local_url: String,
     pub lan_url: String,
     pub public_url: String,
+    /// "self_hosted" (merchant's own HTTPS server), "cloudflare_quick", "cloudflare_named" or "".
+    pub public_url_source: String,
     pub storefront_url: String,
     pub short_qr_url: String,
     pub api_base_url: String,
@@ -333,6 +336,9 @@ struct RuntimeData {
     orders: Vec<IncomingOrderRecord>,
     seen_webhook_events: VecDeque<String>,
     seen_webhook_set: HashSet<String>,
+    /// How this run is reachable from outside: Local (loopback/LAN, optionally behind the
+    /// merchant's own HTTPS server) or a Cloudflare relay. Kept when cloudflared exits.
+    transport: TunnelMode,
 }
 
 impl Default for RuntimeData {
@@ -354,6 +360,7 @@ impl Default for RuntimeData {
             orders: Vec::new(),
             seen_webhook_events: VecDeque::with_capacity(MAX_SEEN_WEBHOOK_EVENTS),
             seen_webhook_set: HashSet::new(),
+            transport: TunnelMode::LocalOnly,
         }
     }
 }
@@ -572,11 +579,10 @@ fn build_status_snapshot() -> TunnelStatusResponse {
     } else {
         String::new()
     };
-    let effective_public_url = if cloudflared_running && !guard.public_url.is_empty() {
-        guard.public_url.clone()
-    } else {
-        String::new()
-    };
+    // N3: an own public HTTPS address is honoured in Local mode (no cloudflared); a Cloudflare
+    // address only while cloudflared runs.
+    let effective_public_url = effective_public_origin(guard.transport, &guard.public_url, cloudflared_running);
+    let public_source = public_url_source(guard.transport, &effective_public_url);
     let base_origin = if !effective_public_url.is_empty() {
         effective_public_url.clone()
     } else if !lan_url.is_empty() {
@@ -619,6 +625,7 @@ fn build_status_snapshot() -> TunnelStatusResponse {
         local_url,
         lan_url,
         public_url: effective_public_url,
+        public_url_source: public_source.to_string(),
         storefront_url,
         short_qr_url,
         api_base_url,
@@ -767,7 +774,9 @@ pub fn stop_external_tunnel_if_airgapped() {
     }
     stop_cloudflared_child();
     if let Ok(mut data) = supervisor().data.write() {
-        if data.mode == "quick_cloudflare" || data.mode == "named_cloudflare" || !data.public_url.is_empty() {
+        // Only Cloudflare relays are external tunnels. An own HTTPS address in Local mode is the
+        // merchant's own server fronting this one, and stays.
+        if data.transport.is_public_relay() {
             data.public_url.clear();
             if data.running {
                 data.mode = if data.bind_host == "0.0.0.0" { "lan".into() } else { "local".into() };
@@ -1754,7 +1763,8 @@ async fn handle_client_connection(
                 if constant_time_eq(expected.as_bytes(), token.as_bytes()) {
                     g.orders.iter().find(|o| o.id == order_id).and_then(|ord| {
                         g.stores.get(&ord.store_slug).map(|st| {
-                            render_checkout_review_page(&st.name, ord, &token, st.allow_local_test_checkout)
+                            let sandbox_ok = sandbox_checkout_permitted(g.transport, &g.public_url, st.allow_local_test_checkout);
+                            render_checkout_review_page(&st.name, ord, &token, sandbox_ok)
                         })
                     })
                 } else {
@@ -1774,7 +1784,11 @@ async fn handle_client_connection(
             let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("");
             let result = {
                 let mut g = data.write().unwrap_or_else(|e| e.into_inner());
-                let allowed = g.stores.get(&slug).map(|s| s.allow_local_test_checkout).unwrap_or(false);
+                let allowed = g
+                    .stores
+                    .get(&slug)
+                    .map(|s| sandbox_checkout_permitted(g.transport, &g.public_url, s.allow_local_test_checkout))
+                    .unwrap_or(false);
                 let expected = order_hmac_token(&g.session_secret, order_id);
                 if !allowed {
                     Err((403u16, "Forbidden", "Local sandbox test confirmation is disabled for this store."))
@@ -2191,7 +2205,8 @@ pub async fn commerce_tunnel_start(req: TunnelStartRequest) -> Result<TunnelStat
     // Validate ALL inputs BEFORE calling shutdown() so invalid requests never tear down a live storefront!
     let mode = validate_tunnel_launch(&req.mode, cloud::is_airgapped(), req.named_token.as_deref())?;
     let port = validate_port(req.port)?;
-    let validated_public_url = validate_custom_public_url(req.custom_public_url.as_deref().unwrap_or(""))?;
+    let validated_public_url = validate_public_origin_for_mode(mode, req.custom_public_url.as_deref().unwrap_or(""))?;
+    validate_sandbox_checkout(mode, &validated_public_url, req.store.allow_local_test_checkout)?;
     validate_store_input_precheck(&req.store)?;
 
     // Stop any previous server/tunnel cleanly before binding
@@ -2220,6 +2235,7 @@ pub async fn commerce_tunnel_start(req: TunnelStartRequest) -> Result<TunnelStat
         }
         .to_string();
         g.port = actual_port;
+        g.transport = mode;
         g.bind_host = bind_host.to_string();
         g.lan_ip = lan_ip;
         g.public_url = validated_public_url;
@@ -2325,6 +2341,9 @@ pub fn commerce_tunnel_sync_store(store: TunnelStoreInput) -> Result<TunnelStatu
     let sup = supervisor();
     {
         let mut g = sup.data.write().unwrap_or_else(|e| e.into_inner());
+        if g.running {
+            validate_sandbox_checkout(g.transport, &g.public_url, store.allow_local_test_checkout)?;
+        }
         let slug = validate_and_insert_store(&mut g, store)?;
         push_event(&mut g, "store_synced", "SYNC", &format!("/s/{slug}"), 200, "Hot-reloaded storefront HTML & catalog");
     }

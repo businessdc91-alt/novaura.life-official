@@ -23,6 +23,9 @@ import {
   getCommerceTunnelStatus,
   syncIncomingTunnelOrders,
   buildMobileQrTargets,
+  getTunnelPreferences,
+  saveTunnelPreferences,
+  isPublicTunnelMode,
 } from '../../src/services/commerce/tunnelService.js';
 import {
   buildStandaloneStorefrontHtml,
@@ -1003,5 +1006,117 @@ test('15. C1b: a no-charge sandbox order can never be released, booked as a sale
     assert.equal(released.order.status, 'PAID_READY_TO_FULFILL');
   } finally {
     restoreDb();
+  }
+});
+
+function withMemoryLocalStorage(seed = {}) {
+  const prev = globalThis.localStorage;
+  const map = new Map(Object.entries(seed));
+  globalThis.localStorage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+    clear: () => map.clear(),
+  };
+  return { map, restore: () => { if (prev === undefined) delete globalThis.localStorage; else globalThis.localStorage = prev; } };
+}
+
+test('16. I1: fresh-profile defaults are Local, LAN off, sandbox off; older saved prefs never keep the unsafe defaults', () => {
+  // No storage at all (fresh profile in a non-browser context)
+  const bare = getTunnelPreferences();
+  assert.equal(bare.mode, 'local');
+  assert.equal(bare.allowLan, false);
+  assert.equal(bare.allowLocalTestCheckout, false);
+
+  // Fresh browser profile
+  let ls = withMemoryLocalStorage();
+  try {
+    const fresh = getTunnelPreferences();
+    assert.deepEqual(
+      { mode: fresh.mode, allowLan: fresh.allowLan, allowLocalTestCheckout: fresh.allowLocalTestCheckout },
+      { mode: 'local', allowLan: false, allowLocalTestCheckout: false }
+    );
+  } finally {
+    ls.restore();
+  }
+
+  // A profile that saved the OLD unsafe defaults (quick + LAN + sandbox) keeps only harmless fields.
+  ls = withMemoryLocalStorage({
+    novaura_commerce_tunnel_prefs_v1: JSON.stringify({
+      mode: 'quick', allowLan: true, allowLocalTestCheckout: true, port: 8790,
+      companionUrl: 'http://127.0.0.1:8787', customPublicUrl: 'https://shop.my-own-vps.example',
+    }),
+  });
+  try {
+    const migrated = getTunnelPreferences();
+    assert.equal(migrated.mode, 'local');
+    assert.equal(migrated.allowLan, false);
+    assert.equal(migrated.allowLocalTestCheckout, false);
+    assert.equal(migrated.port, 8790);
+    assert.equal(migrated.companionUrl, 'http://127.0.0.1:8787');
+    assert.equal(migrated.customPublicUrl, 'https://shop.my-own-vps.example');
+    // Choices made after the upgrade are kept.
+    saveTunnelPreferences({ allowLan: true });
+    assert.equal(getTunnelPreferences().allowLan, true);
+  } finally {
+    ls.restore();
+  }
+});
+
+test('17. I1/N3: sandbox checkout is refused in public modes; Named needs its address; Quick refuses a stale own address', async () => {
+  const store = createBlankStore({ name: 'Public Mode Guard' });
+  await assert.rejects(() => startCommerceTunnel({ store, products: [], mode: 'quick', allowLocalTestCheckout: true }), /sandbox/i);
+  await assert.rejects(
+    () => startCommerceTunnel({ store, products: [], mode: 'named', namedToken: 'a'.repeat(48), customPublicUrl: 'https://shop.example.com', allowLocalTestCheckout: true }),
+    /sandbox/i
+  );
+  await assert.rejects(
+    () => startCommerceTunnel({ store, products: [], mode: 'local', customPublicUrl: 'https://shop.my-own-vps.example', allowLocalTestCheckout: true }),
+    /sandbox/i
+  );
+  await assert.rejects(() => startCommerceTunnel({ store, products: [], mode: 'named', namedToken: 'a'.repeat(48) }), /public HTTPS address/i);
+  await assert.rejects(
+    () => startCommerceTunnel({ store, products: [], mode: 'quick', customPublicUrl: 'https://shop.example.com' }),
+    /Quick Tunnel/i
+  );
+  assert.equal(isPublicTunnelMode('quick'), true);
+  assert.equal(isPublicTunnelMode('named_cloudflare'), true);
+  assert.equal(isPublicTunnelMode('local'), false);
+});
+
+test('18. I1: the Go Live defaults publish with sandbox OFF, so a buyer cannot confirm a no-charge order', async () => {
+  const restoreDb = patchCommerceDb();
+  const store = await saveStore(createBlankStore({ name: 'Default Off Store' }));
+  const prod = await saveProduct({ storeId: store.id, sku: 'D-1', title: 'Linen Tote', retailCents: 3000, supplier: 'unlinked' });
+  const srv = createLiveCommerceServer({ host: '127.0.0.1', port: 0 });
+  const { url, adminToken } = await srv.start();
+  try {
+    // Only what the UI must pass; every other option at its default.
+    await startCommerceTunnel({ store, products: [prod], companionUrl: url, adminToken });
+    const { body: co } = await createCheckout(url, store.slug, prod.id);
+    const token = new URL(co.checkoutUrl, url).searchParams.get('token');
+    const cf = await fetch(`${url}/api/stores/${store.slug}/confirm-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId: co.orderId, token }),
+    });
+    assert.equal(cf.status, 403, 'sandbox confirm must be off by default');
+  } finally {
+    await srv.stop();
+    restoreDb();
+  }
+  // A companion with a public URL refuses a store that asks for sandbox checkout.
+  const pub = createLiveCommerceServer({ host: '127.0.0.1', port: 0, publicUrl: 'https://shop.my-own-vps.example' });
+  const p = await pub.start();
+  try {
+    const res = await fetch(`${p.url}/api/admin/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Sync-Token': p.adminToken },
+      body: JSON.stringify({ slug: 'pub-store', name: 'Pub', html: '<p>x</p>', products: [], allowLocalTestCheckout: true }),
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /sandbox/i);
+  } finally {
+    await pub.stop();
   }
 });

@@ -10,6 +10,8 @@ import {
   buildMobileQrTargets,
   renderPrintableQrSignPng,
   isSafeCustomPublicUrl,
+  isPublicTunnelMode,
+  isSandboxCheckoutAllowed,
 } from '../../../services/commerce/tunnelService.js';
 
 function triggerDownloadDataUrl(dataUrl, filename) {
@@ -247,8 +249,17 @@ export default function LiveTunnelPanel({
   const isLiveHttps = Boolean(
     isRunning &&
       tunnelStatus?.publicUrl &&
-      (tunnelStatus?.runtime !== 'tauri' || tunnelStatus?.cloudflaredRunning)
+      (tunnelStatus?.runtime !== 'tauri' ||
+        tunnelStatus?.cloudflaredRunning ||
+        tunnelStatus?.publicUrlSource === 'self_hosted')
   );
+  // I1: Cloudflare modes are third-party relays (opt-in). Local mode can sit behind the merchant's
+  // own HTTPS server (N3). Sandbox test checkout is for local testing only, never on a public store.
+  const isThirdPartyRelay = isPublicTunnelMode(prefs.mode);
+  const showOwnPublicUrl = prefs.mode === 'local' || prefs.mode === 'named';
+  const effectivePublicUrl = showOwnPublicUrl ? String(prefs.customPublicUrl || '').trim() : '';
+  const sandboxAllowedHere = isSandboxCheckoutAllowed({ mode: prefs.mode, customPublicUrl: effectivePublicUrl });
+  const sandboxOn = sandboxAllowedHere && Boolean(prefs.allowLocalTestCheckout);
   const tel = tunnelStatus?.telemetry || {};
   const recentEvents = Array.isArray(tunnelStatus?.recentEvents) ? tunnelStatus.recentEvents : [];
   const primaryLiveUrl =
@@ -261,8 +272,12 @@ export default function LiveTunnelPanel({
 
   const handleLaunch = () => {
     setLocalError('');
-    if (prefs.mode === 'named' && prefs.customPublicUrl && !isSafeCustomPublicUrl(prefs.customPublicUrl)) {
-      setLocalError('Public HTTPS Origin must start with https:// and contain a valid domain only (e.g. https://shop.yourdomain.com).');
+    if (effectivePublicUrl && !isSafeCustomPublicUrl(effectivePublicUrl)) {
+      setLocalError('Public HTTPS address must start with https:// and contain a valid domain only (e.g. https://shop.yourdomain.com).');
+      return;
+    }
+    if (prefs.mode === 'named' && !effectivePublicUrl) {
+      setLocalError('A Cloudflare Named Tunnel needs its public HTTPS address (the hostname you routed to the tunnel).');
       return;
     }
     onStartTunnel({
@@ -270,8 +285,8 @@ export default function LiveTunnelPanel({
       port: Number(prefs.port) || 0,
       allowLan: Boolean(prefs.allowLan),
       namedToken,
-      customPublicUrl: prefs.customPublicUrl || '',
-      allowLocalTestCheckout: Boolean(prefs.allowLocalTestCheckout),
+      customPublicUrl: effectivePublicUrl,
+      allowLocalTestCheckout: sandboxOn,
       webhookSecrets,
       gatewayCreds,
       companionUrl: prefs.companionUrl || '',
@@ -282,7 +297,7 @@ export default function LiveTunnelPanel({
   const handleSync = () => {
     setLocalError('');
     onSyncStore({
-      allowLocalTestCheckout: Boolean(prefs.allowLocalTestCheckout),
+      allowLocalTestCheckout: sandboxOn,
       webhookSecrets,
       gatewayCreds,
       companionUrl: prefs.companionUrl || '',
@@ -308,7 +323,7 @@ export default function LiveTunnelPanel({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-                1-Click Public HTTPS Tunnel &amp; Mobile Live Checkout
+                Live Storefront Server &amp; Mobile Checkout
               </h3>
               <span
                 data-testid="tunnel-status-badge"
@@ -333,7 +348,7 @@ export default function LiveTunnelPanel({
               )}
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Serves live mobile storefront HTML, authoritative integer-cent checkout, HMAC-SHA256 webhooks &amp; real-time Dexie order sync directly from Sovereign OS.
+              Serves your storefront, server-priced checkout and signed payment webhooks from this PC. Local by default; going public is your choice: your own HTTPS server, or a Cloudflare relay.
             </p>
           </div>
         </div>
@@ -396,9 +411,9 @@ export default function LiveTunnelPanel({
             onChange={(e) => updatePref({ mode: e.target.value })}
             className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-slate-100"
           >
-            <option value="quick">Cloudflare Quick Tunnel (Zero-Config HTTPS)</option>
-            <option value="named">Cloudflare Named Tunnel (Custom Domain)</option>
-            <option value="local">Local / Same Wi-Fi LAN Only (Air-Gap Safe)</option>
+            <option value="local">Local — this PC / same Wi-Fi, no third party (default)</option>
+            <option value="quick">Cloudflare Quick Tunnel — third-party relay (traffic passes through Cloudflare)</option>
+            <option value="named">Cloudflare Named Tunnel — third-party relay (traffic passes through Cloudflare)</option>
           </select>
         </div>
 
@@ -434,40 +449,70 @@ export default function LiveTunnelPanel({
           <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
             <input
               type="checkbox"
+              data-testid="tunnel-allow-lan-checkbox"
               checked={Boolean(prefs.allowLan)}
               onChange={(e) => updatePref({ allowLan: e.target.checked })}
               className="accent-cyan-400"
             />
-            <span>Expose Same-Wi-Fi LAN QR (0.0.0.0)</span>
+            <span>Also serve on this Wi-Fi network (0.0.0.0) for phones nearby</span>
           </label>
-          <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+          <label className={`flex items-center gap-2 text-[11px] ${sandboxAllowedHere ? 'text-slate-300 cursor-pointer' : 'text-slate-500 cursor-not-allowed'}`}>
             <input
               type="checkbox"
-              checked={Boolean(prefs.allowLocalTestCheckout)}
+              data-testid="tunnel-sandbox-checkbox"
+              checked={sandboxOn}
+              disabled={!sandboxAllowedHere}
               onChange={(e) => updatePref({ allowLocalTestCheckout: e.target.checked })}
               className="accent-emerald-400"
             />
-            <span>Allow Sandbox Review Checkout (Held, No Charge)</span>
+            <span>
+              Allow sandbox test checkout (no charge, local testing only)
+              {!sandboxAllowedHere && ' — off for public storefronts'}
+            </span>
           </label>
         </div>
       </div>
 
-      {prefs.mode === 'named' && (
+      {isThirdPartyRelay && (
+        <div
+          data-testid="tunnel-third-party-notice"
+          className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-[11px] text-amber-200 flex items-start gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            Third-party relay: every buyer request, including names and shipping addresses, passes through Cloudflare,
+            which ends HTTPS on its servers and can read it. To keep it off any third party, use Local mode behind your
+            own HTTPS server and enter its address.
+          </span>
+        </div>
+      )}
+
+      {showOwnPublicUrl && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-          <input
-            type="password"
-            value={namedToken}
-            onChange={(e) => setNamedToken(e.target.value)}
-            placeholder="Cloudflare Named Tunnel Token (passed via env TUNNEL_TOKEN only)"
-            className="px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg font-mono text-slate-100 select-text"
-          />
-          <input
-            type="text"
-            value={prefs.customPublicUrl || ''}
-            onChange={(e) => updatePref({ customPublicUrl: e.target.value.trim() })}
-            placeholder="Public HTTPS Origin (e.g. https://shop.yourdomain.com)"
-            className="px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg font-mono text-cyan-300 select-text"
-          />
+          {prefs.mode === 'named' && (
+            <input
+              type="password"
+              value={namedToken}
+              onChange={(e) => setNamedToken(e.target.value)}
+              placeholder="Cloudflare Named Tunnel Token (passed via env TUNNEL_TOKEN only)"
+              className="px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg font-mono text-slate-100 select-text"
+            />
+          )}
+          <div className={prefs.mode === 'named' ? '' : 'md:col-span-2'}>
+            <label className="text-[10px] text-slate-400 uppercase block mb-1">
+              {prefs.mode === 'named'
+                ? 'Named Tunnel public HTTPS address (required)'
+                : 'Your own public HTTPS address (optional — your server or VPS reverse proxy)'}
+            </label>
+            <input
+              type="text"
+              data-testid="tunnel-public-url-input"
+              value={prefs.customPublicUrl || ''}
+              onChange={(e) => updatePref({ customPublicUrl: e.target.value.trim() })}
+              placeholder="https://shop.yourdomain.com"
+              className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg font-mono text-cyan-300 select-text"
+            />
+          </div>
         </div>
       )}
 
