@@ -1,6 +1,17 @@
 // autoFixLoop.js — Autonomous Compile/Test -> Diagnose -> Deterministic/AI Patch -> Re-Verify Loop.
 // Supports offline deterministic repairs, semantic AI context repair with anti-regression rollback,
 // unified line diffs per checkpoint, and multi-source diagnostics (static, semantic, native, runtime, visual).
+//
+// Honesty rules (I10):
+// - The deterministic pass applies only meaning-preserving fixes: a typo or case slip of the only
+//   matching export or file, a missing import of an existing export, a same-name default import,
+//   a standard header, or a brace the indentation places at the end of the file. Anything that
+//   could change behavior (getUser -> getUsers, calc -> calculate, a brace that belongs mid-file)
+//   is returned as a suggestion the user must accept, or reported when its location is unclear.
+// - "EXIT 0 — Workspace clean" is printed only when the diagnostics are clean and every applied
+//   change was meaning-preserving. AI changes count as verified only when acceptance tests ran and
+//   passed; otherwise the run ends with EXIT 2 (review required) and `files` keeps the last
+//   verified state, with the unverified result in `pendingReview`.
 
 import { transform } from 'sucrase';
 import { normalizePath, resolveImport, staticCheck } from './previewBuilder.js';
@@ -133,12 +144,18 @@ export async function collectWorkspaceDiagnostics(files, { verify, compileNative
 
   // 2. Semantic symbol graph checks (deduplicating static missing-import for same path+spec)
   const semanticDiagnostics = auditSymbolGraph(wsIndex);
+  const copyRepairVerdict = (target, sem) => {
+    target.autoFixable = Boolean(sem.autoFixable);
+    target.suggestionKind = sem.suggestionKind || null;
+    target.autoFixReason = sem.autoFixReason || null;
+  };
   for (const sem of semanticDiagnostics) {
     if (sem.code === 'CY-SEM-IMPORT') {
       const existing = staticDiagnostics.find(s => s.type === 'missing-import' && s.path === sem.path && s.spec === sem.spec);
       if (existing) {
         existing.suggestion = sem.suggestion || existing.suggestion;
         existing.suggestedTarget = sem.suggestedTarget || null;
+        copyRepairVerdict(existing, sem);
         if (sem.line && existing.line === 1) existing.line = sem.line;
         if (sem.column && existing.column === 1) existing.column = sem.column;
         continue;
@@ -148,6 +165,7 @@ export async function collectWorkspaceDiagnostics(files, { verify, compileNative
       if (existingNativeStatic) {
         existingNativeStatic.suggestion = sem.suggestion || existingNativeStatic.suggestion;
         existingNativeStatic.suggestedTarget = sem.suggestedTarget || existingNativeStatic.suggestedTarget || null;
+        copyRepairVerdict(existingNativeStatic, sem);
         if (sem.line && existingNativeStatic.line === 1) existingNativeStatic.line = sem.line;
         if (sem.column && existingNativeStatic.column === 1) existingNativeStatic.column = sem.column;
         continue;
@@ -386,31 +404,211 @@ function replaceSpecifierInImportLine(lineText, oldSpec, newSpec, lang, isNative
   return lineText;
 }
 
-function analyzeDelimiterStack(code, lang) {
-  // Reuse stripCommentsAndStringsPreserveLines across all languages (including C++ raw strings,
-  // C++14 digit separators, C# verbatim strings, and JSX text) with 1-to-1 character indices.
-  const stripped = stripCommentsAndStringsPreserveLines(code, lang);
-  const stack = [];
-  const pairs = { ')': '(', ']': '[', '}': '{' };
-  const closeFor = { '(': ')', '[': ']', '{': '}' };
-  let line = 1;
-  let col = 1;
+// ── Brace repair from the layout (I10) ─────────────────────────────────────────────
+// A parser only knows that a "}" is missing, not where: it pairs the braces it has from the
+// inside out, so a "}" missing mid-file shows up as an unclosed block at EOF. Appending there
+// silently moves code into the wrong block (the review's `export function avg` ended up inside
+// `total`). The indentation is the author's own statement of the structure, so a repair is only
+// applied when afterwards every brace agrees with it; a mid-file spot is offered as a suggestion,
+// and anything else is reported.
 
+const OPEN_FOR = { ')': '(', ']': '[', '}': '{' };
+const CLOSE_FOR = { '(': ')', '[': ']', '{': '}' };
+const MAX_LAYOUT_CANDIDATES = 600;
+
+function lineIndentWidth(text) {
+  let w = 0;
+  for (const ch of text) {
+    if (ch === ' ') w += 1;
+    else if (ch === '\t') w += 4;
+    else break;
+  }
+  return w;
+}
+
+/** Pairs, first stray closer and unclosed openers of comment/string-stripped code, with per-line layout. */
+function analyzeLayout(stripped) {
+  const lines = stripped.split('\n');
+  const info = lines.map((l) => {
+    const t = l.trim();
+    return {
+      blank: t === '',
+      indent: lineIndentWidth(l),
+      first: l.length - l.trimStart().length,
+      last: l.trimEnd().length - 1,
+    };
+  });
+  const stack = [];
+  const pairs = [];
+  let stray = null;
+  let line = 0;
+  let col = 0;
   for (let i = 0; i < stripped.length; i++) {
     const ch = stripped[i];
-    if (ch === '\n') { line++; col = 1; continue; }
+    if (ch === '\n') { line++; col = 0; continue; }
     if (ch === '(' || ch === '[' || ch === '{') {
-      stack.push({ ch, line, col });
+      stack.push({ ch, line, col, index: i });
     } else if (ch === ')' || ch === ']' || ch === '}') {
       const top = stack[stack.length - 1];
-      if (!top || top.ch !== pairs[ch]) {
-        return { stray: { ch, line, col, index: i }, unclosed: stack, closeFor };
+      if (!top || top.ch !== OPEN_FOR[ch]) {
+        stray = { ch, line, col, index: i };
+        break;
       }
       stack.pop();
+      pairs.push({ open: top, close: { ch, line, col, index: i } });
     }
     col++;
   }
-  return { stray: null, unclosed: stack, closeFor };
+  return { lines, info, pairs, stray, unclosed: stack };
+}
+
+/** First non-blank line after `fromLine` indented no deeper than `indent`, or -1. */
+function firstDedentLine(info, fromLine, indent) {
+  for (let l = fromLine + 1; l < info.length; l++) {
+    if (!info[l].blank && info[l].indent <= indent) return l;
+  }
+  return -1;
+}
+
+/** True when the braces balance and every multi-line block agrees with the indentation. */
+function isLayoutConsistent(stripped) {
+  const an = analyzeLayout(stripped);
+  if (an.stray || an.unclosed.length) return false;
+  for (const { open, close } of an.pairs) {
+    if (open.line === close.line) continue;
+    const openInfo = an.info[open.line];
+    const closeInfo = an.info[close.line];
+    // A closer that starts its line sits at its opener's indentation.
+    if (closeInfo.first === close.col && closeInfo.indent !== openInfo.indent) return false;
+    // A block opened at the end of a line is not dedented before its closer.
+    if (openInfo.last === open.col) {
+      const dedent = firstDedentLine(an.info, open.line, openInfo.indent);
+      if (dedent !== -1 && dedent < close.line) return false;
+    }
+  }
+  return true;
+}
+
+function lineStartOffsets(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
+  return starts;
+}
+
+/**
+ * Plan a repair for unbalanced (), [] or {} in one file.
+ * Returns { kind: 'none' | 'patch' | 'suggestion' | 'report', content?, description?, reason?, line? }.
+ * - 'patch': the only repair that leaves braces and indentation in agreement, and it is at EOF
+ *   (or removes the stray closer the parser stopped at), so no code changes block.
+ * - 'suggestion': exactly one consistent repair, but it moves code between blocks (mid-file).
+ * - 'report': no repair agrees with the layout; the location can't be determined.
+ */
+function planDelimiterRepair(content, lang) {
+  const stripped = stripCommentsAndStringsPreserveLines(content, lang);
+  const an = analyzeLayout(stripped);
+  if (!an.stray && an.unclosed.length === 0) return { kind: 'none' };
+  const srcLines = content.split('\n');
+  const leading = l => (/^[ \t]*/.exec(srcLines[l] || '')?.[0] || '');
+
+  if (an.stray) {
+    const { ch, line } = an.stray;
+    const removeAt = (text, idx) => {
+      // Drop the whole line when the closer was alone on it; otherwise just the character.
+      const ls = text.lastIndexOf('\n', idx - 1) + 1;
+      const le = text.indexOf('\n', idx);
+      const lineText = text.slice(ls, le === -1 ? text.length : le);
+      const rest = lineText.slice(0, idx - ls) + lineText.slice(idx - ls + 1);
+      if (rest.trim() === '' && le !== -1) return text.slice(0, ls) + text.slice(le + 1);
+      return text.slice(0, idx) + text.slice(idx + 1);
+    };
+    const closers = [];
+    for (let k = 0; k < stripped.length; k++) if (stripped[k] === ch) closers.push(k);
+    if (closers.length > MAX_LAYOUT_CANDIDATES) {
+      return { kind: 'report', line: line + 1, reason: `unexpected '${ch}' on line ${line + 1}; the file is too large to work out which '${ch}' is extra from its indentation` };
+    }
+    const consistent = closers.filter(k => isLayoutConsistent(removeAt(stripped, k)));
+    if (consistent.length === 1) {
+      const k = consistent[0];
+      const kLine = lineStartOffsets(stripped).filter(s => s <= k).length;
+      if (k === an.stray.index) {
+        return { kind: 'patch', content: removeAt(content, k), description: `Removed stray '${ch}' on line ${line + 1}`, line: line + 1 };
+      }
+      return {
+        kind: 'suggestion',
+        content: removeAt(content, k),
+        line: kLine,
+        description: `Remove the extra '${ch}' on line ${kLine}`,
+        reason: `the parser stops at line ${line + 1}, but the indentation says the extra '${ch}' is the one on line ${kLine}; removing it changes which block the code between them belongs to`,
+      };
+    }
+    return {
+      kind: 'report',
+      line: line + 1,
+      reason: `unexpected '${ch}' on line ${line + 1}, and the indentation doesn't show which '${ch}' is the extra one`,
+    };
+  }
+
+  const unclosed = an.unclosed;
+  const firstOpen = unclosed[0];
+  if (unclosed.length > 2) {
+    return { kind: 'report', line: firstOpen.line + 1, reason: `${unclosed.length} brackets are never closed (first on line ${firstOpen.line + 1}); too many to place from the indentation` };
+  }
+
+  // 1. At EOF: only when the indentation agrees the open block(s) run to the end of the file.
+  const closerLines = [...unclosed].reverse().map(u => `${leading(u.line)}${CLOSE_FOR[u.ch]}`);
+  const sep = content.endsWith('\n') || content === '' ? '' : '\n';
+  const tail = `${sep}${closerLines.join('\n')}\n`;
+  if (isLayoutConsistent(stripped + tail)) {
+    const closers = [...unclosed].reverse().map(u => CLOSE_FOR[u.ch]).join('');
+    return {
+      kind: 'patch',
+      content: content + tail,
+      description: `Appended missing closing "${closers}" at EOF (the indentation shows the block opened on line ${firstOpen.line + 1} runs to the end of the file)`,
+      line: firstOpen.line + 1,
+    };
+  }
+
+  // 2. Mid-file: one closer for a block whose indentation ends before any closer appears.
+  if (unclosed.length === 1) {
+    const openers = [
+      ...an.pairs.map(p => p.open),
+      ...unclosed,
+    ].filter(o => an.info[o.line].last === o.col);
+    const starts = lineStartOffsets(stripped);
+    const seen = new Set();
+    const candidates = [];
+    for (const o of openers) {
+      if (candidates.length > 1 || seen.size > MAX_LAYOUT_CANDIDATES) break;
+      const dedent = firstDedentLine(an.info, o.line, an.info[o.line].indent);
+      if (dedent === -1) continue;
+      if (an.lines[dedent].trimStart().startsWith(CLOSE_FOR[o.ch])) continue;
+      let after = dedent - 1;
+      while (after > o.line && an.info[after].blank) after--;
+      const at = starts[after] + an.lines[after].length;
+      const insert = `\n${leading(o.line)}${CLOSE_FOR[o.ch]}`;
+      const key = `${at}|${insert}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!isLayoutConsistent(stripped.slice(0, at) + insert + stripped.slice(at))) continue;
+      candidates.push({ content: content.slice(0, at) + insert + content.slice(at), openLine: o.line + 1, afterLine: after + 1, ch: CLOSE_FOR[o.ch] });
+    }
+    if (candidates.length === 1) {
+      const c = candidates[0];
+      return {
+        kind: 'suggestion',
+        content: c.content,
+        line: c.afterLine,
+        description: `Insert '${c.ch}' after line ${c.afterLine} to close the block opened on line ${c.openLine}`,
+        reason: `the '${c.ch}' is missing mid-file, not at the end: the parser reports the block on line ${firstOpen.line + 1} as unclosed, but the indentation shows the block from line ${c.openLine} ends after line ${c.afterLine}. Adding it there changes which block the following code belongs to, so check it`,
+      };
+    }
+  }
+
+  return {
+    kind: 'report',
+    line: firstOpen.line + 1,
+    reason: `'${firstOpen.ch}' on line ${firstOpen.line + 1} is never closed, and the indentation doesn't show where its '${CLOSE_FOR[firstOpen.ch]}' belongs`,
+  };
 }
 
 function insertImportAtTop(content, importLine) {
@@ -613,15 +811,25 @@ function hasGenuineFreeIdentifierRef(content, lang, symName) {
 /**
  * Apply deterministic, zero-LLM mechanical repairs to workspace files based on diagnostics.
  * Validates each candidate patch locally so it never introduces new syntax or import errors.
+ *
+ * Only meaning-preserving repairs are applied (`patches`). A repair that may change behavior, or
+ * whose target or location is ambiguous, is returned in `suggestions` ({ id, path, line, code,
+ * title, reason, before, after, safe }) for the user to accept, and problems that can't be placed
+ * at all are returned in `reports`. With `{ mode: 'suggest' }` nothing is applied and every
+ * candidate (safe ones included, flagged `safe: true`) comes back as a suggestion.
  */
-export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInput = null) {
+export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInput = null, { mode = 'apply' } = {}) {
   const filesMap = toFilesMap(filesInput);
   const wsIndex = indexInput || buildWorkspaceIndex(filesMap);
   const fileSet = new Set(filesMap.keys());
   const patches = [];
+  const suggestions = [];
+  const reports = [];
   const changedSet = new Set();
+  const suggestionIds = new Set();
+  const reportKeys = new Set();
 
-  const tryCommit = (path, nextContent, description, code) => {
+  const tryCommit = (path, nextContent, description, code, extra = {}) => {
     const norm = normalizePath(path);
     if (!norm || PROTECTED_RE.test(norm)) return false;
     const prev = filesMap.get(norm);
@@ -629,8 +837,42 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
     if (!isCandidateSafe(norm, nextContent, filesMap)) return false;
     filesMap.set(norm, nextContent);
     changedSet.add(norm);
-    patches.push({ path: norm, code, description });
+    patches.push({ path: norm, code, description, safety: 'meaning-preserving', ...extra });
     return true;
+  };
+
+  // Offer a repair without applying it. It must still pass the same local syntax/import check.
+  const offer = (path, nextContent, { title, reason, code, line = 1, safe = false }) => {
+    const norm = normalizePath(path);
+    if (!norm || PROTECTED_RE.test(norm)) return false;
+    const prev = filesMap.get(norm);
+    if (prev === undefined || nextContent === prev) return false;
+    if (!isCandidateSafe(norm, nextContent, filesMap)) return false;
+    const id = `${code || 'CY'}:${norm}:${title}`;
+    if (suggestionIds.has(id)) return false;
+    suggestionIds.add(id);
+    suggestions.push({ id, path: norm, line: Math.max(1, Number(line) || 1), code: code || null, title, reason, before: prev, after: nextContent, safe: Boolean(safe) });
+    return true;
+  };
+
+  // Apply when meaning-preserving (and in apply mode); otherwise offer it as a suggestion.
+  const propose = (safe, path, nextContent, { title, reason, code, line, kind }) => (
+    safe && mode === 'apply'
+      ? tryCommit(path, nextContent, title, code, { kind, reason })
+      : offer(path, nextContent, {
+        title,
+        code,
+        line,
+        safe,
+        reason: safe ? `Looks meaning-preserving (${reason}), but this run did not apply it.` : `Not applied automatically: ${reason}.`,
+      })
+  );
+
+  const report = (path, line, message, code) => {
+    const key = `${path}|${message}`;
+    if (reportKeys.has(key)) return;
+    reportKeys.add(key);
+    reports.push({ path, line, code, message });
   };
 
   for (const d of diagnostics || []) {
@@ -669,7 +911,14 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
         if (updatedLine !== lines[li]) {
           const nextLines = [...lines];
           nextLines[li] = updatedLine;
-          if (tryCommit(diagPath, nextLines.join('\n'), `Rewrote import "${d.spec}" -> "${d.suggestion}"`, d.code)) {
+          const safe = d.autoFixable === true;
+          if (propose(safe, diagPath, nextLines.join('\n'), {
+            title: `${safe && mode === 'apply' ? 'Rewrote' : 'Rewrite'} import "${d.spec}" -> "${d.suggestion}"`,
+            reason: d.autoFixReason || 'the closest file is not provably the one meant',
+            code: d.code,
+            line: li + 1,
+            kind: 'import-path',
+          })) {
             break;
           }
         }
@@ -687,6 +936,8 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
       if (!stmt || stmt.braceStart === -1 || stmt.braceEnd === -1) continue;
 
       if (d.isDefaultMismatch) {
+        const defaultSafe = d.defaultAutoFixable === true;
+        const defaultReason = d.defaultFixReason || 'the default export may be something else';
         const stmtText = current.slice(stmt.stmtStart, stmt.stmtEnd);
         const singleNamedRe = new RegExp(`import\\s*\\{\\s*${escapeRegex(d.importedName)}(?:\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*))?\\s*,?\\s*\\}\\s*from`);
         const singleMatch = singleNamedRe.exec(stmtText);
@@ -694,7 +945,15 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
           const local = singleMatch[1] || d.importedName;
           const nextStmt = stmtText.replace(singleNamedRe, `import ${local} from`);
           const next = current.slice(0, stmt.stmtStart) + nextStmt + current.slice(stmt.stmtEnd);
-          tryCommit(diagPath, next, `Converted named import "{ ${d.importedName} }" to default import "${local}"`, d.code);
+          propose(defaultSafe, diagPath, next, {
+            title: defaultSafe && mode === 'apply'
+              ? `Converted named import "{ ${d.importedName} }" to default import "${local}"`
+              : `Import the default export of ${d.spec || d.targetPath} as "${local}"`,
+            reason: defaultReason,
+            code: d.code,
+            line: d.line,
+            kind: 'default-import',
+          });
           continue;
         }
         const multiNamedRe = /import\s*\{([\s\S]*?)\}\s*from/;
@@ -706,13 +965,25 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
             const local = d.localName || d.importedName;
             const nextStmt = stmtText.replace(multiNamedRe, `import ${local}, { ${remaining.join(', ')} } from`);
             const next = current.slice(0, stmt.stmtStart) + nextStmt + current.slice(stmt.stmtEnd);
-            tryCommit(diagPath, next, `Moved "${d.importedName}" to default import "${local}"`, d.code);
+            propose(defaultSafe, diagPath, next, {
+              title: defaultSafe && mode === 'apply'
+                ? `Moved "${d.importedName}" to default import "${local}"`
+                : `Import the default export of ${d.spec || d.targetPath} as "${local}"`,
+              reason: defaultReason,
+              code: d.code,
+              line: d.line,
+              kind: 'default-import',
+            });
             continue;
           }
         }
       }
 
       if (d.suggestion) {
+        const renameSafe = d.autoFixable === true;
+        const renameReason = d.autoFixReason
+          ? (renameSafe ? d.autoFixReason : `${d.autoFixReason}. It may behave differently (return other data); apply it only if that is what you meant, or add "${d.importedName}" to ${d.targetPath || d.spec}`)
+          : `"${d.suggestion}" is not provably the export that was meant`;
         const braceInner = current.slice(stmt.braceStart + 1, stmt.braceEnd);
         const outsideStripped = stmt.stripped.slice(0, stmt.stmtStart) + ' '.repeat(stmt.stmtEnd - stmt.stmtStart) + stmt.stripped.slice(stmt.stmtEnd);
         const alreadyUsesSuggestion = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegex(d.suggestion)}(?![A-Za-z0-9_$])`).test(outsideStripped);
@@ -732,7 +1003,15 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
             stmt.stmtStart,
             stmt.stmtEnd + delta,
           );
-          tryCommit(diagPath, next, `Corrected export name "${d.importedName}" -> "${d.suggestion}"`, d.code);
+          propose(renameSafe, diagPath, next, {
+            title: renameSafe && mode === 'apply'
+              ? `Corrected export name "${d.importedName}" -> "${d.suggestion}"`
+              : `Rename import "${d.importedName}" -> "${d.suggestion}"`,
+            reason: renameReason,
+            code: d.code,
+            line: d.line,
+            kind: 'export-name',
+          });
         } else {
           const aliasRe = new RegExp(
             `(?<![A-Za-z0-9_$])${escapeRegex(d.importedName)}(?:\\s+as\\s+${escapeRegex(d.localName || d.importedName)})?(?![A-Za-z0-9_$])`,
@@ -740,7 +1019,15 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
           if (!aliasRe.test(braceInner)) continue;
           const nextInner = braceInner.replace(aliasRe, `${d.suggestion} as ${d.localName || d.importedName}`);
           const next = current.slice(0, stmt.braceStart + 1) + nextInner + current.slice(stmt.braceEnd);
-          tryCommit(diagPath, next, `Aliased export "${d.suggestion} as ${d.localName || d.importedName}"`, d.code);
+          propose(renameSafe, diagPath, next, {
+            title: renameSafe && mode === 'apply'
+              ? `Aliased export "${d.suggestion} as ${d.localName || d.importedName}"`
+              : `Import "${d.suggestion}" as "${d.localName || d.importedName}"`,
+            reason: renameReason,
+            code: d.code,
+            line: d.line,
+            kind: 'export-name',
+          });
         }
       }
       continue;
@@ -775,7 +1062,14 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
               ? `import ${sym.name} from '${rel}';`
               : `import { ${sym.name} } from '${rel}';`;
             const nextContent = insertImportAtTop(current, importLine);
-            tryCommit(targetPath, nextContent, `Inserted missing import "${importLine}"`, 'CY-AUTO-IMPORT');
+            // A missing import of the one workspace export with that exact name keeps the meaning.
+            propose(true, targetPath, nextContent, {
+              title: `Inserted missing import "${importLine}"`,
+              reason: `"${symName}" is exported only by ${sym.path}`,
+              code: 'CY-AUTO-IMPORT',
+              line: 1,
+              kind: 'missing-import',
+            });
           }
         }
       }
@@ -788,13 +1082,14 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
       if (!current) continue;
       const lang = detectLanguage(diagPath);
 
-      // 4a. JSX closing tag mismatch
+      // 4a. JSX closing tag mismatch. Where the tag closes decides what it wraps, and the parser
+      // only says where it noticed, so this is always a suggestion.
       const jsxCloseMatch = /Expected corresponding JSX closing tag for <([A-Za-z0-9_.]+)>/i.exec(d.message || '');
       if (jsxCloseMatch && (lang === 'jsx' || lang === 'tsx')) {
         const tag = jsxCloseMatch[1];
         const lines = current.split('\n');
         const errLineIdx = Math.max(0, Math.min(lines.length - 1, (Number(d.line) || 1) - 1));
-        let fixed = false;
+        let offered = false;
         for (const tryIdx of [errLineIdx, Math.max(0, errLineIdx - 1)]) {
           const orig = lines[tryIdx];
           const variants = [
@@ -804,28 +1099,36 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
           for (const v of variants) {
             const copy = [...lines];
             copy[tryIdx] = v;
-            const cand = copy.join('\n');
-            if (tryCommit(diagPath, cand, `Inserted missing closing </${tag}>`, d.code)) {
-              fixed = true;
+            if (propose(false, diagPath, copy.join('\n'), {
+              title: `Insert missing closing </${tag}> on line ${tryIdx + 1}`,
+              reason: `the parser only shows where it noticed the unclosed <${tag}>; where it closes decides which elements it wraps`,
+              code: d.code,
+              line: tryIdx + 1,
+            })) {
+              offered = true;
               break;
             }
           }
-          if (fixed) break;
+          if (offered) break;
         }
-        if (fixed) continue;
+        if (offered) continue;
       }
 
-      // 4b. Delimiter stack repairs (stray closer or 1-2 unclosed EOF openers)
-      const analysis = analyzeDelimiterStack(current, lang);
-      if (analysis.stray) {
-        const { index, ch, line } = analysis.stray;
-        const cand = current.slice(0, index) + current.slice(index + 1);
-        if (tryCommit(diagPath, cand, `Removed stray '${ch}' on line ${line}`, d.code)) continue;
-      } else if (analysis.unclosed.length > 0 && analysis.unclosed.length <= 2) {
-        const closers = [...analysis.unclosed].reverse().map(u => analysis.closeFor[u.ch]).join('');
-        const sep = current.endsWith('\n') ? '' : '\n';
-        const cand = `${current}${sep}${closers}\n`;
-        if (tryCommit(diagPath, cand, `Appended missing closing "${closers}" at EOF`, d.code)) continue;
+      // 4b. Stray closer or unclosed opener(s), placed from the indentation.
+      const plan = planDelimiterRepair(current, lang);
+      if (plan.kind === 'patch') {
+        if (propose(true, diagPath, plan.content, {
+          title: plan.description,
+          reason: 'braces and indentation agree after it',
+          code: d.code,
+          line: plan.line,
+          kind: 'delimiter',
+        })) continue;
+      } else if (plan.kind === 'suggestion') {
+        if (offer(diagPath, plan.content, { title: plan.description, reason: `Not applied automatically: ${plan.reason}.`, code: d.code, line: plan.line })) continue;
+      } else if (plan.kind === 'report') {
+        report(diagPath, plan.line || d.line || 1, plan.reason, d.code);
+        continue;
       }
     }
 
@@ -841,11 +1144,19 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
         [/\bunordered_map\b/, '<unordered_map>'],
         [/\b(sort|min|max|find)\b/, '<algorithm>'],
       ];
+      // Adding a standard header or using-directive only makes declarations visible.
+      const addHeader = (next, title, code) => propose(true, diagPath, next, {
+        title,
+        reason: 'a standard header only makes declarations visible',
+        code,
+        line: 1,
+        kind: 'std-include',
+      });
       let patched = false;
       if (/\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$/i.test(diagPath)) {
         for (const [re, hdr] of cppHeaderMap) {
           if (re.test(msg) && !current.includes(hdr)) {
-            if (tryCommit(diagPath, `#include ${hdr}\n${current}`, `Added missing #include ${hdr}`, 'CY-NATIVE-STDINC')) {
+            if (addHeader(`#include ${hdr}\n${current}`, `Added missing #include ${hdr}`, 'CY-NATIVE-STDINC')) {
               patched = true;
               break;
             }
@@ -853,9 +1164,9 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
         }
       } else if (/\.cs$/i.test(diagPath)) {
         if (/\bConsole\b/.test(msg) && !/using\s+System\s*;/.test(current)) {
-          patched = tryCommit(diagPath, `using System;\n${current}`, 'Added missing "using System;"', 'CY-NATIVE-USING');
+          patched = addHeader(`using System;\n${current}`, 'Added missing "using System;"', 'CY-NATIVE-USING');
         } else if (/\bList\b/.test(msg) && !/using\s+System\.Collections\.Generic\s*;/.test(current)) {
-          patched = tryCommit(diagPath, `using System.Collections.Generic;\n${current}`, 'Added missing "using System.Collections.Generic;"', 'CY-NATIVE-USING');
+          patched = addHeader(`using System.Collections.Generic;\n${current}`, 'Added missing "using System.Collections.Generic;"', 'CY-NATIVE-USING');
         }
       }
       if (patched) continue;
@@ -869,11 +1180,15 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
       const nPath = normalizePath(ni.path || '');
       if (ni.type === 'native-syntax' && nPath && !PROTECTED_RE.test(nPath)) {
         const current = filesMap.get(nPath);
-        const lang = detectLanguage(nPath);
-        const analysis = analyzeDelimiterStack(current, lang);
-        if (analysis.unclosed.length > 0 && analysis.unclosed.length <= 2) {
-          const closers = [...analysis.unclosed].reverse().map(u => analysis.closeFor[u.ch]).join('');
-          tryCommit(nPath, `${current}${current.endsWith('\n') ? '' : '\n'}${closers}\n`, `Appended missing closing "${closers}" at EOF`, ni.code || 'CY-NATIVE-SYNTAX');
+        if (typeof current !== 'string') continue;
+        const plan = planDelimiterRepair(current, detectLanguage(nPath));
+        const code = ni.code || 'CY-NATIVE-SYNTAX';
+        if (plan.kind === 'patch') {
+          propose(true, nPath, plan.content, { title: plan.description, reason: 'braces and indentation agree after it', code, line: plan.line, kind: 'delimiter' });
+        } else if (plan.kind === 'suggestion') {
+          offer(nPath, plan.content, { title: plan.description, reason: `Not applied automatically: ${plan.reason}.`, code, line: plan.line });
+        } else if (plan.kind === 'report') {
+          report(nPath, plan.line || ni.line || 1, plan.reason, code);
         }
       }
     }
@@ -883,8 +1198,30 @@ export function applyDeterministicRepairs(filesInput, diagnostics = [], indexInp
     files: [...filesMap.entries()].map(([path, content]) => ({ path, content })),
     changedPaths: [...changedSet],
     patches,
+    suggestions,
+    reports,
     summary: patches.length ? patches.map(p => `${p.path}: ${p.description}`).join('; ') : 'No deterministic repairs applicable.',
   };
+}
+
+/**
+ * Apply a suggestion the user accepted. Refuses if the file changed since the suggestion was made.
+ * Returns { files, changedPaths }.
+ */
+export function applySuggestion(filesInput, suggestion) {
+  if (!suggestion?.path || typeof suggestion.after !== 'string' || typeof suggestion.before !== 'string') {
+    throw new Error('Not a Cybeni Auto-Fix suggestion.');
+  }
+  const path = normalizePath(suggestion.path);
+  if (!path || PROTECTED_RE.test(path)) throw new Error('Suggestions never touch .cybeni/.');
+  const files = cloneFiles(filesInput);
+  const file = files.find(f => f.path === path);
+  if (!file) throw new Error(`${path} no longer exists; run Auto-Fix again for a fresh suggestion.`);
+  if (file.content !== suggestion.before) {
+    throw new Error(`${path} has changed since this suggestion was made; run Auto-Fix again for a fresh suggestion.`);
+  }
+  file.content = suggestion.after;
+  return { files, changedPaths: [path] };
 }
 
 function applyAiReplyToFiles(currentFiles, reply) {
@@ -956,8 +1293,109 @@ function formatDiagnosticsForPrompt(diagnostics) {
     .join('\n');
 }
 
+// ── Honest reporting helpers (I10) ─────────────────────────────────────────────────
+
+/** Which checks a diagnostics pass actually ran, for the [VERIFY]/[EXIT] lines. */
+function describeChecks(diag) {
+  const ran = ['static', 'symbols'];
+  const notRun = [];
+  const nr = diag?.nativeResult;
+  if (nr) ran.push(nr.browserOnly || nr.compiler === 'static-only' ? 'native (static only)' : 'native compiler');
+  if (diag?.verifyResult) ran.push('preview');
+  else notRun.push('preview');
+  const results = Array.isArray(diag?.verifyResult?.tests) ? diag.verifyResult.tests : [];
+  const testsPassed = results.filter(t => t.passed).length;
+  if (results.length) ran.push(`${testsPassed}/${results.length} acceptance test(s)`);
+  else notRun.push('acceptance tests');
+  return { ran, notRun, testsTotal: results.length, testsPassed };
+}
+
+function checksText(checks, label = 're-checked') {
+  return `${label}: ${checks.ran.join(', ')}${checks.notRun.length ? `; not run: ${checks.notRun.join(', ')}` : ''}`;
+}
+
+/** Diagnostics clean and acceptance tests actually ran in the preview and all passed: behavior is verified. */
+function isAcceptanceVerified(diag) {
+  const results = Array.isArray(diag?.verifyResult?.tests) ? diag.verifyResult.tests : [];
+  return diag?.exitCode === 0 && results.length > 0 && results.every(t => t.passed);
+}
+
+function errorSignature(d) {
+  return `${d.source}|${d.code}|${d.path || ''}|${String(d.message || '').replace(/\d+/g, '#')}`;
+}
+
+function changedBetween(before, after) {
+  const a = toFilesMap(before);
+  const b = toFilesMap(after);
+  return [...new Set([...a.keys(), ...b.keys()])].filter(p => a.get(p) !== b.get(p));
+}
+
+/**
+ * Re-run every available check after a change the user accepted (or any time), and say honestly
+ * what is clean and what was never checked. Returns { ok, exitCode, status, exitLine, logs,
+ * diagnostics, counts, suggestions, reports, verification }.
+ */
+export async function recheckWorkspace(files, { verify, compileNative } = {}, { tests = [], accepted = [] } = {}) {
+  const diag = await collectWorkspaceDiagnostics(files, { verify, compileNative, tests });
+  const checks = describeChecks(diag);
+  const logs = diag.logs.map(l => (/^\[[A-Z]+\]/.test(l) ? l : `[CHECK] ${l}`));
+  const acceptedTitles = (accepted || []).map(s => s?.title).filter(Boolean);
+  logs.push(`[VERIFY] Re-check${acceptedTitles.length ? ' after your accepted change' : ''}: ${diag.counts.errors} error(s), ${diag.counts.warnings} warning(s) — ${checksText(checks, 'checked')}`);
+  for (const d of diag.diagnostics) {
+    logs.push(`[DIAG] ${d.severity.toUpperCase()} ${d.code} ${d.path || '(workspace)'}:${d.line}:${d.column} — ${d.message}`);
+  }
+  let suggestions = [];
+  let reports = [];
+  if (diag.counts.errors > 0) {
+    const s = applyDeterministicRepairs(files, diag.diagnostics, diag.index, { mode: 'suggest' });
+    suggestions = s.suggestions;
+    reports = s.reports;
+  }
+  let exitCode;
+  let status;
+  let exitLine;
+  if (diag.counts.errors > 0) {
+    exitCode = 1;
+    status = 'errors';
+    exitLine = `EXIT 1 — ${diag.counts.errors} error(s) remaining${acceptedTitles.length ? ' after your accepted change' : ''}${suggestions.length ? `; ${suggestions.length} suggestion(s) need your review` : ''}`;
+  } else if (acceptedTitles.length) {
+    exitCode = 0;
+    status = 'user-accepted';
+    const behavior = checks.testsTotal > 0 && checks.testsPassed === checks.testsTotal
+      ? `${checks.testsPassed}/${checks.testsTotal} acceptance test(s) pass`
+      : 'no acceptance test checks its behavior — confirm it in the preview';
+    exitLine = `EXIT 0 — Diagnostics clean after the change you accepted (${acceptedTitles.join('; ')}); ${behavior}`;
+  } else {
+    exitCode = 0;
+    status = 'clean';
+    exitLine = `EXIT 0 — Workspace clean (0 errors; ${checksText(checks, 'checked')})`;
+  }
+  logs.push(`[EXIT] ${exitLine}`);
+  return {
+    ok: exitCode === 0,
+    exitCode,
+    status,
+    exitLine,
+    logs,
+    diagnostics: diag.diagnostics,
+    counts: diag.counts,
+    suggestions,
+    reports,
+    verification: checks,
+  };
+}
+
 /**
  * Run the autonomous compile/test -> diagnose -> deterministic/AI patch -> re-verify loop.
+ *
+ * Result: { ok, exitCode, status, exitLine, files, changedPaths, pendingReview, suggestions, reports,
+ * checkpoints, diagnostics, savedDiagnostics, verification, terminalLogs, summary, ... }.
+ * - exitCode 0: clean. status 'clean' (only meaning-preserving fixes) or 'verified' (AI changes
+ *   that the acceptance tests confirmed).
+ * - exitCode 1 ('errors'): errors remain; see `suggestions` and `reports`.
+ * - exitCode 2 ('needs-review'): diagnostics clean, but an AI change has no acceptance test behind it.
+ * `files`/`changedPaths` are the last verified state (safe to save); unverified changes are only in
+ * `pendingReview` ({ files, changedPaths }) and in checkpoints marked `verified: false`.
  */
 export async function runAutoFixLoop(input = {}, hooks = {}) {
   const slug = String(input.slug || 'project');
@@ -970,9 +1408,14 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
   const { runModel, verify, compileNative, onLog, onStep, onCheckpoint, onFiles, isCancelled } = hooks;
   const terminalLogs = [];
   const checkpoints = [];
-  const allChanged = new Set();
   const unavailable = new Set();
   const priorAttempts = [];
+  const loggedSuggestionIds = new Set();
+  const loggedReportKeys = new Set();
+  let latestSuggestions = [];
+  let latestReports = [];
+  let safePatchCount = 0;
+  let aiRoundsApplied = 0;
 
   const checkCancelled = () => {
     if (isCancelled?.()) throw new Error('CANCELLED');
@@ -984,7 +1427,22 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
     onLog?.(line);
   };
 
+  const logSuggestionsAndReports = (det) => {
+    for (const s of det.suggestions || []) {
+      if (loggedSuggestionIds.has(s.id)) continue;
+      loggedSuggestionIds.add(s.id);
+      emitLog(`[SUGGEST] ${s.path}:${s.line} — ${s.title}. ${s.reason}`);
+    }
+    for (const r of det.reports || []) {
+      const key = `${r.path}|${r.message}`;
+      if (loggedReportKeys.has(key)) continue;
+      loggedReportKeys.add(key);
+      emitLog(`[WARN] Not auto-fixed: ${r.path}:${r.line} — ${r.message}. Fix it by hand.`);
+    }
+  };
+
   let currentFiles = cloneFiles(input.files || []);
+  const initialFiles = cloneFiles(currentFiles);
   checkCancelled();
 
   onStep?.({ phase: 'diagnose', round: 0, status: 'running' });
@@ -1016,23 +1474,37 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
   onStep?.({ phase: 'diagnose', round: 0, status: 'done', errorCount: initialErrors });
 
   if (currentDiag.exitCode === 0) {
-    emitLog('[EXIT] EXIT 0 — Workspace clean (0 errors)');
+    const checks = describeChecks(currentDiag);
+    const exitLine = `EXIT 0 — Workspace clean (0 errors; ${checksText(checks, 'checked')})`;
+    emitLog(`[EXIT] ${exitLine}`);
     return {
       ok: true,
       exitCode: 0,
+      status: 'clean',
+      exitLine,
       roundsRun: 0,
       initialErrors: 0,
       remainingErrors: 0,
       resolvedErrors: 0,
       files: currentFiles,
       changedPaths: [],
+      pendingReview: null,
+      suggestions: [],
+      reports: [],
       checkpoints,
       diagnostics: currentDiag.diagnostics,
+      savedDiagnostics: currentDiag.diagnostics,
+      verification: checks,
       terminalLogs,
       summary: 'Workspace clean (0 errors).',
     };
   }
 
+  // The last state every applied change was verified for: meaning-preserving deterministic fixes,
+  // or AI changes confirmed by passing acceptance tests. Only this state is returned as `files`.
+  let stateVerified = true;
+  let verifiedFiles = cloneFiles(currentFiles);
+  let verifiedDiag = currentDiag;
   let roundsRun = 0;
 
   for (let round = 1; round <= maxRounds; round++) {
@@ -1043,18 +1515,45 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
     let accepted = false;
     let revertedRegression = false;
 
-    // 1. Deterministic repair pass
+    // 1. Deterministic repair pass (meaning-preserving fixes only; the rest become suggestions)
+    let roundSuggestions = [];
     if (mode !== 'ai') {
       onStep?.({ phase: 'deterministic', round, status: 'running' });
       const det = applyDeterministicRepairs(currentFiles, currentDiag.diagnostics, currentDiag.index);
+      roundSuggestions = det.suggestions;
+      latestSuggestions = det.suggestions;
+      latestReports = det.reports;
+      logSuggestionsAndReports(det);
       if (det.changedPaths.length > 0) {
+        // Re-run every check (preview and acceptance tests too, when the loop has them).
         const nextDiag = await collectWorkspaceDiagnostics(det.files, { verify, compileNative, tests });
         checkCancelled();
-        if (nextDiag.counts.errors < prevErrorCount || nextDiag.exitCode === 0) {
+        const prevErrors = currentDiag.diagnostics.filter(d => d.severity === 'error');
+        const nextErrors = nextDiag.diagnostics.filter(d => d.severity === 'error');
+        const prevSigs = new Set(prevErrors.map(errorSignature));
+        const nextSigs = new Set(nextErrors.map(errorSignature));
+        const resolvedTargets = prevErrors.filter(d => !nextSigs.has(errorSignature(d))).length;
+        const fixedImportFiles = new Set(det.patches.filter(p => p.kind === 'import-path').map(p => p.path));
+        const prevHadRuntime = prevErrors.some(d => d.source === 'runtime');
+        const newErrors = nextErrors.filter(d => !prevSigs.has(errorSignature(d)));
+        // An import that now resolves lets the next checks run; what they find is revealed, not caused.
+        const isRevealed = d => (d.code === 'CY-SEM-EXPORT' && fixedImportFiles.has(d.path)) || (d.source === 'runtime' && prevHadRuntime);
+        const prevBlank = currentDiag.diagnostics.some(d => d.code === 'CY-BLANK');
+        const nextBlank = nextDiag.diagnostics.some(d => d.code === 'CY-BLANK');
+        const syntaxCount = diag => diag.diagnostics.filter(d => d.code === 'CY-SYNTAX' || d.type === 'syntax' || d.type === 'native-syntax').length;
+        const introducedSyntax = syntaxCount(nextDiag) > syntaxCount(currentDiag);
+        const progressed = nextDiag.counts.errors < prevErrorCount
+          || nextDiag.exitCode === 0
+          || (resolvedTargets > 0 && newErrors.every(isRevealed));
+        if (progressed && !introducedSyntax && !(nextBlank && !prevBlank)) {
           currentFiles = cloneFiles(det.files);
           currentDiag = nextDiag;
           accepted = true;
-          for (const p of det.changedPaths) allChanged.add(p);
+          safePatchCount += det.patches.length;
+          if (stateVerified) {
+            verifiedFiles = cloneFiles(currentFiles);
+            verifiedDiag = currentDiag;
+          }
           const diffs = buildCheckpointDiffs(beforeSnapshot, currentFiles, det.changedPaths);
           const cp = {
             id: `cp_${round}`,
@@ -1062,6 +1561,7 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
             label: `Round ${round} (Deterministic)`,
             engine: 'deterministic',
             status: 'applied',
+            verified: stateVerified,
             timestamp: new Date().toISOString(),
             prevErrorCount,
             errorCount: currentDiag.counts.errors,
@@ -1073,15 +1573,23 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
             files: cloneFiles(currentFiles),
           };
           checkpoints.push(cp);
-          emitLog(`[PATCH] Round ${round} deterministic: ${det.summary}`);
-          emitLog(`[VERIFY] Round ${round}: ${currentDiag.counts.errors} error(s), ${currentDiag.counts.warnings} warning(s)`);
+          emitLog(`[PATCH] Round ${round} deterministic (meaning-preserving): ${det.summary}`);
+          emitLog(`[VERIFY] Round ${round}: ${currentDiag.counts.errors} error(s), ${currentDiag.counts.warnings} warning(s) — ${checksText(describeChecks(currentDiag))}`);
+          for (const d of newErrors) {
+            emitLog(`[VERIFY] Round ${round} now also reports ${d.code} ${d.path || '(workspace)'}:${d.line} — ${d.message}`);
+          }
           onCheckpoint?.(cp);
           onFiles?.(cloneFiles(currentFiles), det.changedPaths);
           onStep?.({ phase: 'deterministic', round, status: 'done', errorCount: currentDiag.counts.errors });
           if (currentDiag.exitCode === 0) break;
           continue;
         } else {
-          emitLog(`[WARN] Round ${round} deterministic patch did not reduce errors (${nextDiag.counts.errors} >= ${prevErrorCount}).`);
+          const why = introducedSyntax
+            ? 'it introduced a syntax error'
+            : nextBlank && !prevBlank
+              ? 'it made the preview blank'
+              : `errors did not go down (${nextDiag.counts.errors} >= ${prevErrorCount})${newErrors.length ? `, new: ${newErrors.slice(0, 3).map(d => d.code).join(', ')}` : ''}`;
+          emitLog(`[WARN] Round ${round} deterministic patch not kept: re-check showed ${why}.`);
         }
       }
       onStep?.({ phase: 'deterministic', round, status: 'skipped' });
@@ -1130,6 +1638,9 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
           request ? `## Original request\n${request}` : '',
           `## Diagnostics to fix (${prevErrorCount} error(s))\n${diagSummary}`,
           priorAttempts.length ? `## Previous failed attempts (do not repeat)\n${priorAttempts.join('\n')}` : '',
+          roundSuggestions.length
+            ? `## Offline suggestions NOT applied (they may change behavior)\n${roundSuggestions.slice(0, 10).map(s => `- ${s.path}:${s.line}: ${s.title}. ${s.reason}`).join('\n')}\nPrefer the fix that keeps the intended behavior (for example, write the missing function) over a rename to a different symbol.`
+            : '',
           `## Workspace context\n${context}`,
           '## Task\nFix every reported error cleanly and concisely.',
         ].filter(Boolean).join('\n\n');
@@ -1159,7 +1670,7 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
       checkCancelled();
       if (aiExhausted && !reply) {
         onStep?.({ phase: 'ai-repair', round, status: 'skipped' });
-        emitLog(`[WARN] Round ${round}: AI repair unavailable; keeping ${allChanged.size} prior verified file change(s).`);
+        emitLog(`[WARN] Round ${round}: AI repair unavailable; keeping ${changedBetween(initialFiles, currentFiles).length} file change(s) from earlier rounds.`);
         break;
       }
 
@@ -1222,13 +1733,22 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
           currentFiles = cloneFiles(applied.files);
           currentDiag = nextDiag;
           accepted = true;
-          for (const p of applied.changedPaths) allChanged.add(p);
+          aiRoundsApplied++;
+          // AI edits change behavior by design; they are verified only by passing acceptance tests.
+          const aiVerified = isAcceptanceVerified(currentDiag);
+          const aiTestsRan = describeChecks(currentDiag).testsTotal > 0;
+          stateVerified = aiVerified;
+          if (aiVerified) {
+            verifiedFiles = cloneFiles(currentFiles);
+            verifiedDiag = currentDiag;
+          }
           const cp = {
             id: `cp_${round}`,
             round,
             label: `Round ${round} (AI Repair)`,
             engine: 'ai',
             status: 'applied',
+            verified: aiVerified,
             timestamp: new Date().toISOString(),
             prevErrorCount,
             errorCount: currentDiag.counts.errors,
@@ -1239,8 +1759,8 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
             files: cloneFiles(currentFiles),
           };
           checkpoints.push(cp);
-          emitLog(`[PATCH] Round ${round} AI updated ${applied.changedPaths.join(', ')}`);
-          emitLog(`[VERIFY] Round ${round}: ${currentDiag.counts.errors} error(s), ${currentDiag.counts.warnings} warning(s)`);
+          emitLog(`[PATCH] Round ${round} AI updated ${applied.changedPaths.join(', ')} (behavior ${aiVerified ? 'confirmed by acceptance tests' : aiTestsRan ? 'not confirmed: the acceptance tests do not all pass yet' : 'not verified: no acceptance test covers it'})`);
+          emitLog(`[VERIFY] Round ${round}: ${currentDiag.counts.errors} error(s), ${currentDiag.counts.warnings} warning(s) — ${checksText(describeChecks(currentDiag))}`);
           onCheckpoint?.(cp);
           onFiles?.(cloneFiles(currentFiles), applied.changedPaths);
           onStep?.({ phase: 'ai-repair', round, status: 'done', errorCount: currentDiag.counts.errors });
@@ -1259,26 +1779,74 @@ export async function runAutoFixLoop(input = {}, hooks = {}) {
 
   const remainingErrors = currentDiag.counts.errors;
   const resolvedErrors = Math.max(0, initialErrors - remainingErrors);
-  if (currentDiag.exitCode === 0) {
-    emitLog(`[EXIT] EXIT 0 — Workspace clean (resolved ${resolvedErrors} error(s))`);
+  const checks = describeChecks(currentDiag);
+  const pendingPaths = stateVerified ? [] : changedBetween(verifiedFiles, currentFiles);
+  const pendingReview = stateVerified
+    ? null
+    : { files: cloneFiles(currentFiles), changedPaths: pendingPaths, diagnostics: currentDiag.diagnostics };
+
+  // Suggestions for the state that will be saved (the last verified one), so they apply cleanly.
+  if (verifiedDiag.counts.errors > 0) {
+    const fresh = applyDeterministicRepairs(verifiedFiles, verifiedDiag.diagnostics, verifiedDiag.index, { mode: 'suggest' });
+    latestSuggestions = fresh.suggestions;
+    latestReports = fresh.reports;
+    logSuggestionsAndReports(fresh);
   } else {
-    emitLog(`[EXIT] EXIT 1 — ${remainingErrors} error(s) remaining (${resolvedErrors} resolved)`);
+    latestSuggestions = [];
+    latestReports = [];
   }
+  const suggestionNote = latestSuggestions.length ? `; ${latestSuggestions.length} suggestion(s) need your review` : '';
+  const reportNote = latestReports.length ? `; ${latestReports.length} problem(s) need a manual fix` : '';
+
+  let exitCode;
+  let status;
+  let exitLine;
+  if (currentDiag.exitCode === 0 && stateVerified && aiRoundsApplied === 0) {
+    exitCode = 0;
+    status = 'clean';
+    exitLine = `EXIT 0 — Workspace clean (resolved ${resolvedErrors} error(s)${safePatchCount ? ` with ${safePatchCount} meaning-preserving fix(es)` : ''}; ${checksText(checks)})`;
+  } else if (currentDiag.exitCode === 0 && stateVerified) {
+    exitCode = 0;
+    status = 'verified';
+    exitLine = `EXIT 0 — Verified by acceptance tests: 0 errors and ${checks.testsPassed}/${checks.testsTotal} acceptance test(s) pass after AI changes (resolved ${resolvedErrors} error(s); ${checksText(checks)}). Review the diff in the checkpoint timeline.`;
+  } else if (currentDiag.exitCode === 0) {
+    exitCode = 2;
+    status = 'needs-review';
+    exitLine = `EXIT 2 — Review required: 0 errors, but AI changed ${pendingPaths.join(', ') || 'files'} and ${checks.testsTotal ? 'the acceptance tests did not confirm it' : 'no acceptance test checks that behavior'}. Not saved — inspect the diff, then Accept or Revert the checkpoint.`;
+  } else {
+    exitCode = 1;
+    status = 'errors';
+    exitLine = `EXIT 1 — ${remainingErrors} error(s) remaining (${resolvedErrors} resolved)${suggestionNote}${reportNote}${pendingPaths.length ? `; unverified AI changes to ${pendingPaths.join(', ')} are not saved` : ''}`;
+  }
+  emitLog(`[EXIT] ${exitLine}`);
+
+  const summary = status === 'clean'
+    ? `Resolved ${resolvedErrors} error(s) in ${roundsRun} round(s).`
+    : status === 'verified'
+      ? `Resolved ${resolvedErrors} error(s); the AI changes pass ${checks.testsPassed}/${checks.testsTotal} acceptance test(s).`
+      : status === 'needs-review'
+        ? `0 errors, but the AI changes to ${pendingPaths.join(', ')} are unverified and not saved — review them, then Accept or Revert.`
+        : `${remainingErrors} error(s) remaining after ${roundsRun} round(s) (${resolvedErrors} resolved)${suggestionNote}.`;
 
   return {
-    ok: currentDiag.ok,
-    exitCode: currentDiag.exitCode,
+    ok: exitCode === 0,
+    exitCode,
+    status,
+    exitLine,
     roundsRun,
     initialErrors,
     remainingErrors,
     resolvedErrors,
-    files: currentFiles,
-    changedPaths: [...allChanged],
+    files: cloneFiles(verifiedFiles),
+    changedPaths: changedBetween(initialFiles, verifiedFiles),
+    pendingReview,
+    suggestions: latestSuggestions,
+    reports: latestReports,
     checkpoints,
     diagnostics: currentDiag.diagnostics,
+    savedDiagnostics: verifiedDiag.diagnostics,
+    verification: checks,
     terminalLogs,
-    summary: currentDiag.ok
-      ? `Resolved ${resolvedErrors} error(s) in ${roundsRun} round(s).`
-      : `${remainingErrors} error(s) remaining after ${roundsRun} round(s) (${resolvedErrors} resolved).`,
+    summary,
   };
 }

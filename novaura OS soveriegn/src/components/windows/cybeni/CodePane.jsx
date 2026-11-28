@@ -585,6 +585,7 @@ export default function CodePane({
     && selectedCp.status !== 'reverted-regression'
     && selectedCp.status !== 'accepted'
     && selectedCp.status !== 'reverted'
+    && selectedCp.status !== 'superseded'
   );
   const canRevertSelected = Boolean(
     selectedCp
@@ -923,6 +924,18 @@ export default function CodePane({
                     )}
                     {cp.status === 'reverted' && (
                       <span className="px-1 rounded text-[9px] bg-slate-800 text-slate-400 border border-slate-700">reverted</span>
+                    )}
+                    {cp.status === 'superseded' && (
+                      <span className="px-1 rounded text-[9px] bg-slate-800 text-slate-400 border border-slate-700" title="A later change you accepted builds on this round">superseded</span>
+                    )}
+                    {cp.status === 'applied' && cp.verified === false && (
+                      <span
+                        data-testid="cybeni-checkpoint-unverified"
+                        className="px-1 rounded text-[9px] bg-amber-950/80 text-amber-300 border border-amber-700/50"
+                        title="Not verified by acceptance tests and not saved. Accept Fix saves it; Revert discards it."
+                      >
+                        unverified · not saved
+                      </span>
                     )}
                   </button>
                 );

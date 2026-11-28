@@ -86,7 +86,8 @@
         },
         {
           path: 'src/components/InvoiceCard.jsx',
-          // Deliberate Bug #2: Misspelled named export `calcOrderTotal` (actual export: `calculateOrderTotal`)
+          // Deliberate Bug #2: Named import `calcOrderTotal` (actual export: `calculateOrderTotal`). An
+          // abbreviation is a different name, so Auto-Fix offers this rename as a suggestion (I10).
           content: [
             "import React from 'react';",
             "import { calcOrderTotal, formatUsd } from '../utils/pricing.js';",

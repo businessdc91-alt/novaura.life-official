@@ -11,7 +11,7 @@ import { publishHostedSite } from '../../services/sovereignMesh.js';
 import { marketplacePublish } from '../../services/marketplacePublishService.js';
 import { runPipeline, phasesFor, TESTS_PATH } from '../../services/cybeni/pipeline.js';
 import { buildWorkspaceIndex, auditSymbolGraph } from '../../services/cybeni/symbolIndex.js';
-import { runAutoFixLoop } from '../../services/cybeni/autoFixLoop.js';
+import { applySuggestion, buildCheckpointDiffs, recheckWorkspace, runAutoFixLoop } from '../../services/cybeni/autoFixLoop.js';
 import { listCybeniModels, runModel, suggestRoles } from '../../services/cybeni/models.js';
 import { createAppAiBridge } from '../../services/cybeni/appAiBridge.js';
 import { kernel } from '../../kernel/NovaKernel.js';
@@ -1035,9 +1035,13 @@ export default function CybeniBuilderWindow({ props: windowProps } = {}) {
         return;
       }
 
+      // I10: res.files is the last verified state. Unverified AI changes stay in their checkpoint
+      // (Accept saves them), so nothing unverified is written here.
       const finalFiles = Array.isArray(res.files) ? res.files : before;
-      await replaceProjectFiles(runSlug, finalFiles);
-      await createCheckpoint(runSlug, `Auto-Fix (${res.ok ? 'Exit 0' : `Exit ${res.exitCode ?? 1}`})`, finalFiles);
+      if (res.changedPaths?.length) {
+        await replaceProjectFiles(runSlug, finalFiles);
+        await createCheckpoint(runSlug, `Auto-Fix (${res.ok ? 'Exit 0' : `Exit ${res.exitCode ?? 1}`})`, finalFiles);
+      }
       if (!mountedRef.current || activeSlugRef.current !== runSlug) return;
       setCheckReport(null);
       await loadFiles(runSlug, { clearDrafts: true });
@@ -1066,7 +1070,9 @@ export default function CybeniBuilderWindow({ props: windowProps } = {}) {
         roundsRun: res.roundsRun ?? 0,
         terminalLogs: finalLogs.length ? finalLogs : prev.terminalLogs,
         checkpoints: finalCps.length ? finalCps : prev.checkpoints,
-        diagnostics: Array.isArray(res.diagnostics) ? res.diagnostics : [],
+        diagnostics: Array.isArray(res.savedDiagnostics) ? res.savedDiagnostics : (Array.isArray(res.diagnostics) ? res.diagnostics : []),
+        suggestions: Array.isArray(res.suggestions) ? res.suggestions : [],
+        status: res.status || null,
         summary: res.summary || '',
         mode: chosenMode,
       }));
@@ -1105,6 +1111,83 @@ export default function CybeniBuilderWindow({ props: windowProps } = {}) {
     }
   };
 
+  // I10: a suggestion (a fix that may change behavior) is applied only when the user accepts it.
+  // It is saved with a checkpoint to undo it, and then every check runs again.
+  const applyAutoFixSuggestion = async (suggestion) => {
+    if (!slug || !suggestion || running || autoFixState.running) return;
+    const runSlug = slug;
+    await flushDrafts();
+    const current = await loadProjectFiles(runSlug);
+    let next;
+    try {
+      next = applySuggestion(current, suggestion);
+    } catch (err) {
+      say(err.message, 'warn');
+      return;
+    }
+    await createCheckpoint(runSlug, `Before suggestion: ${suggestion.title}`.slice(0, 120), current);
+    await replaceProjectFiles(runSlug, next.files);
+    if (!mountedRef.current || activeSlugRef.current !== runSlug) return;
+    await loadFiles(runSlug, { clearDrafts: true });
+    setChangedPaths(next.changedPaths);
+    // Earlier Auto-Fix rounds no longer include this change, so "Accept" on them would drop it:
+    // mark them superseded and record the accepted suggestion as its own checkpoint.
+    const userCp = {
+      id: `cp_user_${Date.now()}`,
+      round: (autoFixCheckpoints.reduce((m, c) => Math.max(m, Number(c.round) || 0), 0)) + 1,
+      label: 'Your accepted suggestion',
+      engine: 'user-accepted',
+      status: 'accepted',
+      timestamp: new Date().toISOString(),
+      changedPaths: next.changedPaths,
+      diffs: buildCheckpointDiffs(current, next.files, next.changedPaths),
+      filesBefore: current,
+      files: next.files,
+      summary: suggestion.title,
+    };
+    const supersede = list => [...list.map(c => (c.status === 'applied' ? { ...c, status: 'superseded' } : c)), userCp];
+    setAutoFixCheckpoints(supersede);
+    setActiveCheckpointId(userCp.id);
+    const testsFile = next.files.find(f => f.path === TESTS_PATH);
+    let tests = [];
+    if (testsFile) {
+      try { tests = normalizeTests(JSON.parse(testsFile.content)); } catch { tests = []; }
+    }
+    setAutoFixState(prev => ({
+      ...prev,
+      running: true,
+      suggestions: [],
+      checkpoints: supersede(prev.checkpoints || []),
+      terminalLogs: [...prev.terminalLogs, { text: `[PATCH] Applied the suggestion you accepted: ${suggestion.path} — ${suggestion.title}`, at: Date.now() }],
+    }));
+    try {
+      const rc = await recheckWorkspace(next.files, {
+        verify: (snap, o) => verifyInHiddenFrame(snap, o),
+        compileNative: (snap) => compileNativeProject(runSlug, snap, { checkOnly: true }),
+      }, { tests, accepted: [suggestion] });
+      if (!mountedRef.current || activeSlugRef.current !== runSlug) return;
+      setAutoFixState(prev => ({
+        ...prev,
+        running: false,
+        exitCode: rc.exitCode,
+        status: rc.status,
+        diagnostics: rc.diagnostics,
+        suggestions: rc.suggestions,
+        terminalLogs: [...prev.terminalLogs, ...rc.logs.map(text => ({ text, at: Date.now() }))],
+        summary: rc.exitLine,
+      }));
+      say(rc.exitLine.replace(/^EXIT \d+ — /, ''), rc.ok ? 'good' : 'warn');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setAutoFixState(prev => ({
+        ...prev,
+        running: false,
+        terminalLogs: [...prev.terminalLogs, { text: `[WARN] Re-check after the accepted suggestion failed: ${err.message}`, level: 'warn', at: Date.now() }],
+      }));
+      say(`Re-check failed: ${err.message}`, 'bad');
+    }
+  };
+
   const toFileList = (collection) => {
     if (Array.isArray(collection)) return collection.map(f => ({ path: f.path, content: String(f.content ?? '') }));
     if (collection && typeof collection === 'object') {
@@ -1118,7 +1201,7 @@ export default function CybeniBuilderWindow({ props: windowProps } = {}) {
     const cp = autoFixCheckpoints.find(c => c.id === cpId);
     if (!cp) return;
     const isBaseline = cp.round === 0 || cp.id === 'cp_0' || cp.status === 'baseline';
-    if (isBaseline || cp.status === 'reverted-regression' || cp.status === 'accepted' || cp.status === 'reverted') {
+    if (isBaseline || cp.status === 'reverted-regression' || cp.status === 'accepted' || cp.status === 'reverted' || cp.status === 'superseded') {
       return;
     }
     const targetList = toFileList(cp.files);
@@ -1131,7 +1214,9 @@ export default function CybeniBuilderWindow({ props: windowProps } = {}) {
     setAutoFixCheckpoints(markAccepted);
     setActiveCheckpointId(null);
     setAutoFixState(prev => ({ ...prev, checkpoints: markAccepted(prev.checkpoints) }));
-    say(`Accepted checkpoint "${cp.label || cp.id}" as clean baseline.`, 'good');
+    say(cp.verified === false
+      ? `Saved "${cp.label || cp.id}" because you accepted it — its behavior was not verified by acceptance tests.`
+      : `Accepted checkpoint "${cp.label || cp.id}" as clean baseline.`, cp.verified === false ? 'warn' : 'good');
   };
 
   const handleRevertCheckpoint = async (cpId) => {
@@ -1580,6 +1665,7 @@ export default function CybeniBuilderWindow({ props: windowProps } = {}) {
                 autoFixState={autoFixState}
                 onRunAutoFix={runAutoFix}
                 onStopAutoFix={stopAutoFix}
+                onApplySuggestion={applyAutoFixSuggestion}
                 onJumpToDiagnostic={handleJumpToDiagnostic}
                 onInspectCheckpoint={handleInspectCheckpoint}
                 autoFixMode={autoFixMode}

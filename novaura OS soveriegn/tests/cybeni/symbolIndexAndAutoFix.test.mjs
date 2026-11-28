@@ -26,6 +26,8 @@ import {
   collectWorkspaceDiagnostics,
   runAutoFixLoop,
 } from '../../src/services/cybeni/autoFixLoop.js';
+import * as symbolIndexApi from '../../src/services/cybeni/symbolIndex.js';
+import * as autoFixApi from '../../src/services/cybeni/autoFixLoop.js';
 import { staticCheck } from '../../src/services/cybeni/previewBuilder.js';
 import { nativeStaticCheck } from '../../src/services/cybeni/nativeReference.js';
 import { isUnavailable, parseFileBlocks, runPipeline } from '../../src/services/cybeni/pipeline.js';
@@ -492,6 +494,9 @@ test('4. auditSymbolGraph detects unresolved imports, missing named exports, def
   assert.ok(exportTypo, 'emits CY-SEM-EXPORT for misspelled named export');
   assert.equal(exportTypo.suggestion, 'calculateOrderTotal');
   assert.equal(exportTypo.isDefaultMismatch, false);
+  // I10: "calc" -> "calculate" is an abbreviation expansion (a different word), so it stays a suggestion.
+  assert.equal(exportTypo.autoFixable, false, 'abbreviation expansion is offered, never auto-applied');
+  assert.equal(unresolved.autoFixable, true, 'InvoiceCrd -> InvoiceCard is a one-letter typo of the only matching file');
 
   const defaultMismatch = diags.find(d => d.code === 'CY-SEM-EXPORT' && d.importedName === 'InvoiceCard');
   assert.ok(defaultMismatch, 'emits CY-SEM-EXPORT for named import of default export');
@@ -622,13 +627,16 @@ test('7. runAutoFixLoop (deterministic) repairs 3 simultaneous React bugs with d
     '',
   ].join('\n'); // missing closing '}'
 
+  // I10: the export-name bug is a genuine typo (swapped letters), which is the kind the
+  // deterministic pass may fix on its own. An abbreviation such as calcOrderTotal is a
+  // suggestion only (see tests 4 and 17).
   const brokenApp = [
     'import React from "react";',
     'import InvoiceCard from "./components/InvoiceCrd.jsx";',
-    'import { calcOrderTotal } from "./utils/math.js";',
+    'import { calcualteOrderTotal } from "./utils/math.js";',
     '',
     'export default function App() {',
-    '  const total = calcOrderTotal([{ price: 15, qty: 2 }]);',
+    '  const total = calcualteOrderTotal([{ price: 15, qty: 2 }]);',
     '  return <InvoiceCard total={total} />;',
     '}',
   ].join('\n');
@@ -1100,10 +1108,16 @@ test('13. P5-C2 & P5-C3: zero-corruption auto-patcher guards short names, multil
     appAfter.includes('} from "./calcTotal.js";'),
     'multi-line import path "./calcTotal.js" is NEVER rewritten',
   );
+  // I10: calcTotal -> calculateTotal is an abbreviation expansion, so it is offered, not applied.
+  assert.ok(appAfter.includes('  calcTotal,\n} from "./calcTotal.js";'), 'calcTotal import is not renamed automatically');
+  const aliasSuggestion = (det.suggestions || []).find(s => s.path === 'src/App.jsx' && /calculateTotal/.test(s.title));
+  assert.ok(aliasSuggestion, 'calcTotal -> calculateTotal is offered as a suggestion');
   assert.ok(
-    appAfter.includes('calculateTotal as calcTotal'),
+    aliasSuggestion.after.includes('calculateTotal as calcTotal'),
     'shorthand object collision uses safe alias instead of mutating object property key',
   );
+  assert.ok(aliasSuggestion.after.includes('const payload = { calcTotal };'), 'suggested patch keeps the object shorthand key');
+  assert.ok(aliasSuggestion.after.includes('const mapped = { calcTotal: api.calcTotal() };'), 'suggested patch keeps property key & member access');
   assert.ok(appAfter.includes('const payload = { calcTotal };'), 'object shorthand key preserved');
   assert.ok(appAfter.includes('const mapped = { calcTotal: api.calcTotal() };'), 'property key & member access preserved');
 
@@ -1394,4 +1408,330 @@ test('15. P5-H8, P5-M1 & P5-M4: native C++ #include repair + dedup, templates, C
   assert.ok(ctx.includes('```src/Huge.js\n'), 'oversized file still packed as code block');
   assert.ok(ctx.includes('brokenTargetLine250'), 'diagnostic-centered slice includes line 250');
   assert.ok(ctx.length <= 4200, `sliced context stays bounded (${ctx.length} chars)`);
+});
+
+// ── I10 (re-verification 2026-11-27) ─────────────────────────────────────────────
+// The deterministic pass may only apply fixes that keep the code's meaning (a one-letter typo
+// or case slip of the only matching export or file, a missing import of an existing export,
+// a brace the layout says belongs at the end of the file). Anything that could change
+// behavior is offered as a suggestion, and "EXIT 0 — Workspace clean" is only printed when
+// the diagnostics are clean and nothing unverified or behavior-changing was applied.
+
+const I10_USER_FILES = () => [
+  { path: 'index.html', content: '<!DOCTYPE html>\n<html><head><meta charset="UTF-8" /><title>Team</title></head>\n<body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body></html>' },
+  { path: 'src/main.jsx', content: "import React from 'react';\nimport { createRoot } from 'react-dom/client';\nimport App from './App.jsx';\ncreateRoot(document.getElementById('root')).render(<App />);\n" },
+  { path: 'src/users.js', content: "const PEOPLE = [{ id: 1, name: 'Ann' }, { id: 2, name: 'Bo' }];\nexport function getUsers() { return PEOPLE; }\nexport function getUserCount() { return PEOPLE.length; }\n" },
+  { path: 'src/App.jsx', content: "import React from 'react';\nimport { getUser } from './users.js';\n\nexport default function App() {\n  const u = getUser(1);\n  return <h1 data-testid=\"greeting\">Hello, {u.name}!</h1>;\n}\n" },
+];
+
+// Mimics the preview: an import of a name users.js doesn't export fails at module link time.
+// Nothing here can see that getUsers(1) renders "Hello, !" — only an acceptance test could.
+const i10BrowserLikeVerify = async (fs) => {
+  const app = fs.find(f => f.path === 'src/App.jsx')?.content || '';
+  const users = fs.find(f => f.path === 'src/users.js')?.content || '';
+  const imported = /import\s*\{\s*([A-Za-z_$][\w$]*)\s*\}\s*from\s*'\.\/users\.js'/.exec(app)?.[1];
+  if (imported && !new RegExp(`export function ${imported}\\b`).test(users)) {
+    const msg = `SyntaxError: The requested module '@cy/src/users.js' does not provide an export named '${imported}'`;
+    return { errors: [msg], errorDetails: [{ message: msg, source: '@cy/src/App.jsx:2:10', line: 2, column: 10 }], blank: false };
+  }
+  return { errors: [], errorDetails: [], blank: false };
+};
+
+test('16. I10: getUser is never auto-renamed to the different export getUsers; it is a suggestion and the loop never claims clean', async () => {
+  const files = I10_USER_FILES();
+  const app0 = files.find(f => f.path === 'src/App.jsx').content;
+
+  const diag = await collectWorkspaceDiagnostics(files);
+  const exportDiag = diag.diagnostics.find(d => d.code === 'CY-SEM-EXPORT' && d.importedName === 'getUser');
+  assert.ok(exportDiag, 'missing export is still diagnosed');
+  assert.equal(exportDiag.suggestion, 'getUsers', '"Did you mean getUsers?" is still offered');
+  assert.equal(exportDiag.autoFixable, false, 'but it is marked as not safe to apply automatically');
+
+  const det = applyDeterministicRepairs(files, diag.diagnostics, diag.index);
+  assert.deepEqual(det.patches, [], 'no deterministic patch for getUser -> getUsers');
+  assert.deepEqual(det.changedPaths, []);
+  assert.equal(det.files.find(f => f.path === 'src/App.jsx').content, app0, 'App.jsx untouched');
+  const sug = (det.suggestions || []).find(s => s.path === 'src/App.jsx');
+  assert.ok(sug, 'the rename is offered as a suggestion');
+  assert.match(sug.reason, /singular\/plural/i, 'the suggestion says why it was not applied');
+  assert.equal(sug.before, app0);
+  assert.ok(/getUsers\(1\)/.test(sug.after) && !/getUser\(/.test(sug.after), 'the suggested patch is the full rename, ready to apply');
+
+  for (const mode of ['deterministic', 'auto']) {
+    const res = await runAutoFixLoop({ files, mode, roles: {}, slug: 'team' }, { verify: i10BrowserLikeVerify });
+    assert.equal(res.exitCode, 1, `${mode}: errors remain, so EXIT 1`);
+    assert.equal(res.ok, false);
+    assert.equal(res.files.find(f => f.path === 'src/App.jsx').content, app0, `${mode}: nothing saved-worthy changed`);
+    assert.deepEqual(res.changedPaths, []);
+    assert.ok(!res.terminalLogs.some(l => /Workspace clean/.test(l)), `${mode}: never prints "Workspace clean"`);
+    assert.ok(!res.terminalLogs.some(l => /\[PATCH\]/.test(l)), `${mode}: no [PATCH] line`);
+    assert.ok(res.terminalLogs.some(l => /\[SUGGEST\].*getUser.*getUsers/.test(l)), `${mode}: logs the suggestion`);
+    assert.ok(res.terminalLogs.some(l => /EXIT 1 .*suggestion/i.test(l)), `${mode}: the exit line points at the waiting suggestion`);
+    assert.equal(res.suggestions.length, 1, `${mode}: one suggestion is returned for the UI`);
+  }
+});
+
+test('17. I10: singular/plural, prefix/suffix and different-word pairs are never auto-applied (names, paths, default imports)', async () => {
+  const { classifyNameRepair } = symbolIndexApi;
+  assert.equal(typeof classifyNameRepair, 'function', 'classifyNameRepair is exported');
+  const notSafe = [
+    ['getUser', 'getUsers'], ['getUsers', 'getUser'], ['item', 'items'], ['category', 'categories'], ['loadBox', 'loadBoxes'],
+    ['calcOrderTotal', 'calculateOrderTotal'], ['getUser', 'getUserById'], ['total', 'subtotal'], ['fetchUser', 'refetchUser'],
+    ['createParse', 'createParser'], ['getCache', 'getCached'], ['getUser', 'setUser'], ['User', 'user'], ['getV2', 'getV3'],
+    ['useAuth', 'userAuth'], ['fromData', 'formData'], ['getState', 'getStat'], ['readerFor', 'renderFor'],
+  ];
+  for (const [wrong, cand] of notSafe) {
+    const r = classifyNameRepair(wrong, cand);
+    assert.equal(r.safe, false, `${wrong} -> ${cand} must not be auto-applied (got ${r.kind}: ${r.reason})`);
+    assert.ok(r.reason && r.reason.length > 10, `${wrong} -> ${cand} explains why`);
+  }
+  for (const [wrong, cand] of [['getUser', 'getUsers'], ['category', 'categories'], ['item', 'items'], ['getUsers', 'getUser']]) {
+    assert.match(classifyNameRepair(wrong, cand).reason, /singular\/plural/i, `${wrong}/${cand} is named as singular/plural`);
+  }
+
+  // End to end: a singular module path, a singular export name, and a named import of a
+  // differently named default export all stay as they are and become suggestions.
+  const files = [
+    { path: 'src/users.js', content: 'export function listUsers() { return []; }\n' },
+    { path: 'src/models.js', content: 'export const categories = ["a"];\n' },
+    { path: 'src/Layout.jsx', content: 'export default function Layout() { return <main />; }\n' },
+    {
+      path: 'src/App.jsx',
+      content: [
+        "import { listUsers } from './user.js';",
+        "import { category } from './models.js';",
+        "import { Header } from './Layout.jsx';",
+        'export default function App() { return <div><Header />{listUsers().length}{category}</div>; }',
+        '',
+      ].join('\n'),
+    },
+  ];
+  const app0 = files[3].content;
+  const diag = await collectWorkspaceDiagnostics(files);
+  const det = applyDeterministicRepairs(files, diag.diagnostics, diag.index);
+  assert.deepEqual(det.patches, [], `no patches (got ${JSON.stringify(det.patches)})`);
+  assert.equal(det.files.find(f => f.path === 'src/App.jsx').content, app0);
+  const titles = (det.suggestions || []).map(s => `${s.title} :: ${s.reason}`);
+  assert.ok(titles.some(t => /users\.js/.test(t) && /singular\/plural/i.test(t)), `./user.js -> ./users.js is a suggestion (${JSON.stringify(titles)})`);
+  assert.ok(titles.some(t => /categories/.test(t) && /singular\/plural/i.test(t)), `category -> categories is a suggestion (${JSON.stringify(titles)})`);
+  assert.ok(titles.some(t => /Header/.test(t) && /Layout/.test(t)), `{ Header } -> default Layout is a suggestion (${JSON.stringify(titles)})`);
+
+  const res = await runAutoFixLoop({ files, mode: 'deterministic' });
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.files.find(f => f.path === 'src/App.jsx').content, app0);
+});
+
+test('18. I10: a "}" missing mid-file is never appended at EOF; layouts that do not show where it goes are reported, not patched', async () => {
+  // The reviewer's case: the for-loop's "}" is missing, so the parser pairs the function's "}"
+  // with the loop and an EOF append would nest `export function avg` inside `total`.
+  const calc = 'export function total(items) {\n  let t = 0;\n  for (const i of items) {\n    t += i;\n  return t;\n}\n\nexport function avg(items) {\n  return total(items) / items.length;\n}\n';
+  const f = [{ path: 'src/calc.js', content: calc }];
+  const d = await collectWorkspaceDiagnostics(f);
+  assert.ok(d.diagnostics.some(x => x.code === 'CY-SYNTAX' && x.path === 'src/calc.js'), 'syntax error diagnosed');
+  const r = applyDeterministicRepairs(f, d.diagnostics, d.index);
+  assert.equal(r.files[0].content, calc, 'calc.js is not patched');
+  assert.deepEqual(r.patches, []);
+  const s = (r.suggestions || []).find(x => x.path === 'src/calc.js');
+  assert.ok(s, 'a suggestion is offered where the indentation says the brace belongs');
+  assert.ok(s.after.includes('    t += i;\n  }\n  return t;\n}'), `closes the loop before "return t;" (got:\n${s?.after})`);
+  assert.ok(s.after.endsWith('  return total(items) / items.length;\n}\n'), 'the suggestion leaves the end of the file alone');
+
+  const loop = await runAutoFixLoop({ files: f, mode: 'deterministic' });
+  assert.equal(loop.exitCode, 1);
+  assert.equal(loop.files[0].content, calc);
+  assert.ok(!loop.terminalLogs.some(l => /Workspace clean|Appended missing closing/.test(l)), 'no EOF append, no clean claim');
+
+  // A function whose "}" is missing before the next function: suggestion before `function b`, not EOF.
+  const twoFns = 'function a() {\n  return 1;\n\nfunction b() {\n  return 2;\n}\n';
+  const f2 = [{ path: 'src/two.js', content: twoFns }];
+  const d2 = await collectWorkspaceDiagnostics(f2);
+  const r2 = applyDeterministicRepairs(f2, d2.diagnostics, d2.index);
+  assert.equal(r2.files[0].content, twoFns, 'two.js is not patched');
+  const s2 = (r2.suggestions || []).find(x => x.path === 'src/two.js');
+  assert.ok(s2 && s2.after.startsWith('function a() {\n  return 1;\n}\n'), `suggests closing a() before b() (got:\n${s2?.after})`);
+
+  // No indentation to go by: report only — no patch and no suggestion.
+  const flat = 'function a() {\nif (x) {\nreturn 1;\n}\n';
+  const f3 = [{ path: 'src/flat.js', content: flat }];
+  const d3 = await collectWorkspaceDiagnostics(f3);
+  const r3 = applyDeterministicRepairs(f3, d3.diagnostics, d3.index);
+  assert.equal(r3.files[0].content, flat);
+  assert.equal((r3.suggestions || []).filter(x => x.path === 'src/flat.js').length, 0, 'no guessed suggestion');
+  assert.ok((r3.reports || []).some(x => x.path === 'src/flat.js' && /indentation/i.test(x.message)), 'the problem is reported with the reason');
+  const loop3 = await runAutoFixLoop({ files: f3, mode: 'deterministic' });
+  assert.ok(loop3.terminalLogs.some(l => /Not auto-fixed: src\/flat\.js/.test(l)), 'the loop reports it in the terminal');
+});
+
+test('19. I10: honest exit status — "Workspace clean" only for clean + meaning-preserving; unverified AI changes need review and are not in res.files', async () => {
+  const FENCE3 = '```';
+  // 19a. AI-only change, no acceptance tests: diagnostics clean, but behavior unverified -> EXIT 2.
+  const aiFiles = [
+    { path: 'index.html', content: '<!DOCTYPE html><html><body><div id="root"></div><script type="module" src="src/App.jsx"></script></body></html>' },
+    { path: 'src/App.jsx', content: 'export default function App() {\n  return <div>{greet()}</div>;\n}\n' },
+  ];
+  const greetVerify = async (fs) => {
+    const app = fs.find(x => x.path === 'src/App.jsx')?.content || '';
+    if (!/function greet\(/.test(app)) {
+      const msg = 'ReferenceError: greet is not defined';
+      return { errors: [msg], errorDetails: [{ message: msg, source: '@cy/src/App.jsx:2:16', line: 2, column: 16 }], blank: false };
+    }
+    return { errors: [], errorDetails: [], blank: false };
+  };
+  const greetModel = async () => `${FENCE3}src/App.jsx\nfunction greet() { return 'Hi'; }\nexport default function App() {\n  return <div>{greet()}</div>;\n}\n${FENCE3}`;
+  const a = await runAutoFixLoop(
+    { files: aiFiles, mode: 'auto', roles: { developer: 'local|ollama:qwen' }, slug: 'ai-unverified' },
+    { runModel: greetModel, verify: greetVerify },
+  );
+  assert.equal(a.remainingErrors, 0, 'AI change makes diagnostics clean');
+  assert.equal(a.exitCode, 2, 'but EXIT 2: review required');
+  assert.equal(a.status, 'needs-review');
+  assert.equal(a.ok, false);
+  assert.ok(!a.terminalLogs.some(l => /Workspace clean/.test(l)), 'never "Workspace clean" after an unverified AI change');
+  assert.ok(a.terminalLogs.some(l => /EXIT 2 .*review/i.test(l) && /acceptance test/i.test(l)), 'exit line says why');
+  assert.equal(a.files.find(x => x.path === 'src/App.jsx').content, aiFiles[1].content, 'res.files holds only verified state');
+  assert.deepEqual(a.changedPaths, [], 'no verified change');
+  assert.ok(a.pendingReview, 'the unverified change is returned for review');
+  assert.ok(a.pendingReview.files.find(x => x.path === 'src/App.jsx').content.includes('function greet('));
+  assert.deepEqual(a.pendingReview.changedPaths, ['src/App.jsx']);
+  assert.equal(a.checkpoints.find(cp => cp.round === 1)?.verified, false, 'checkpoint is marked unverified');
+
+  // 19b. Only meaning-preserving fixes, no preview hook: EXIT 0 "Workspace clean", and it says what did not run.
+  const pathFiles = [
+    { path: 'index.html', content: '<!DOCTYPE html><html><body><div id="root"></div><script type="module" src="src/main.jsx"></script></body></html>' },
+    { path: 'src/utils/pricing.js', content: 'export function formatUsd(n) { return "$" + n; }\n' },
+    { path: 'src/main.jsx', content: 'import { formatUsd } from "./utils/pricng.js";\nconsole.log(formatUsd(1));\n' },
+  ];
+  const b = await runAutoFixLoop({ files: pathFiles, mode: 'deterministic' });
+  assert.equal(b.exitCode, 0);
+  assert.equal(b.status, 'clean');
+  const exitB = b.terminalLogs.find(l => /\[EXIT\]/.test(l));
+  assert.match(exitB, /EXIT 0 — Workspace clean/);
+  assert.match(exitB, /meaning-preserving/i);
+  assert.match(exitB, /not run: .*preview/i, 'honest about the preview not running');
+  assert.ok(b.files.find(x => x.path === 'src/main.jsx').content.includes('./utils/pricing.js'));
+
+  // 19c. Safe deterministic fix, then an unverified AI change: res.files keeps only the safe fix.
+  const mixed = [
+    { path: 'index.html', content: '<!DOCTYPE html><html><body><div id="root"></div><script type="module" src="src/App.jsx"></script></body></html>' },
+    { path: 'src/utils/pricing.js', content: 'export function formatUsd(n) { return "$" + n; }\n' },
+    { path: 'src/App.jsx', content: 'import { formatUsd } from "./utils/pricng.js";\nexport default function App() {\n  return <div>{greet()}{formatUsd(2)}</div>;\n}\n' },
+  ];
+  const mixedModel = async () => `${FENCE3}src/App.jsx\nimport { formatUsd } from "./utils/pricing.js";\nfunction greet() { return 'Hi'; }\nexport default function App() {\n  return <div>{greet()}{formatUsd(2)}</div>;\n}\n${FENCE3}`;
+  const c = await runAutoFixLoop(
+    { files: mixed, mode: 'auto', roles: { developer: 'local|ollama:qwen' } },
+    { runModel: mixedModel, verify: greetVerify },
+  );
+  assert.equal(c.exitCode, 2);
+  const savedApp = c.files.find(x => x.path === 'src/App.jsx').content;
+  assert.ok(savedApp.includes('./utils/pricing.js'), 'the verified path fix is kept');
+  assert.ok(!savedApp.includes('function greet('), 'the unverified AI change is not in res.files');
+  assert.ok(c.pendingReview.files.find(x => x.path === 'src/App.jsx').content.includes('function greet('));
+
+  // 19d. AI change verified by passing acceptance tests: EXIT 0, but worded as acceptance-verified, not "Workspace clean".
+  const tests = [{ id: 'T1', name: 'Greets', steps: [{ do: 'expect_text', text: 'Hi' }] }];
+  const d = await runAutoFixLoop(
+    { files: aiFiles, mode: 'auto', roles: { developer: 'local|ollama:qwen' }, tests },
+    {
+      runModel: greetModel,
+      verify: async (fs, o) => {
+        const base = await greetVerify(fs);
+        const ok = base.errors.length === 0;
+        return { ...base, tests: (o?.tests || []).map(t => ({ id: t.id, name: t.name, passed: ok, message: ok ? '' : 'no greeting' })) };
+      },
+    },
+  );
+  assert.equal(d.exitCode, 0);
+  assert.equal(d.status, 'verified');
+  const exitD = d.terminalLogs.find(l => /\[EXIT\]/.test(l));
+  assert.match(exitD, /acceptance test/i);
+  assert.doesNotMatch(exitD, /Workspace clean/);
+  assert.ok(d.files.find(x => x.path === 'src/App.jsx').content.includes('function greet('), 'acceptance-verified change is kept');
+  assert.equal(d.pendingReview, null);
+});
+
+test('20. I10: genuine typos, case slips, same-name default imports, missing imports and an EOF brace still auto-fix', async () => {
+  const { classifyNameRepair } = symbolIndexApi;
+  const safe = [
+    ['calcualteOrderTotal', 'calculateOrderTotal'], // swapped letters
+    ['formatusd', 'formatUsd'], // case slip, same first letter
+    ['InvoiceCrd', 'InvoiceCard'], // one letter missing inside a word
+    ['renderHeadr', 'renderHeader'],
+    ['engin', 'engine'], // last letter missing (not an inflection)
+    ['pricng', 'pricing'],
+  ];
+  for (const [wrong, cand] of safe) {
+    const r = classifyNameRepair(wrong, cand);
+    assert.equal(r.safe, true, `${wrong} -> ${cand} is a genuine typo (got ${r.kind}: ${r.reason})`);
+  }
+
+  const files = [
+    { path: 'index.html', content: '<!DOCTYPE html><html><body><div id="root"></div><script type="module" src="src/main.jsx"></script></body></html>' },
+    { path: 'src/main.jsx', content: 'import App from "./App.jsx";\nconsole.log(App);\n' },
+    { path: 'src/utils/pricing.js', content: 'export function calculateOrderTotal(items) { return items.length; }\nexport function formatUsd(n) { return "$" + n; }\n' },
+    { path: 'src/Card.jsx', content: 'export default function Card({ label }) {\n  return (\n    <div>{label}</div>\n  );\n' },
+    { path: 'src/Badge.jsx', content: 'export default function Badge() { return <b>ok</b>; }\n' },
+    {
+      path: 'src/App.jsx',
+      content: [
+        "import { calcualteOrderTotal, formatusd } from './utils/pricng.js';",
+        "import Card from './Card.jsx';",
+        "import { Badge } from './Badge.jsx';",
+        'export default function App() {',
+        '  return <Card label={formatusd(calcualteOrderTotal([1, 2]))}><Badge /></Card>;',
+        '}',
+        '',
+      ].join('\n'),
+    },
+  ];
+  const res = await runAutoFixLoop({ files, mode: 'deterministic', maxRounds: 4 });
+  assert.equal(res.exitCode, 0, res.terminalLogs.join('\n'));
+  assert.equal(res.status, 'clean');
+  const app = res.files.find(f => f.path === 'src/App.jsx').content;
+  assert.ok(app.includes("from './utils/pricing.js'"), 'path typo fixed');
+  assert.ok(app.includes('formatUsd(calculateOrderTotal([1, 2]))'), 'name typos fixed at the call site');
+  assert.ok(app.includes("import Badge from './Badge.jsx';"), 'named import of the same-name default export converted');
+  assert.ok(res.files.find(f => f.path === 'src/Card.jsx').content.endsWith('  );\n}\n'), 'EOF brace appended where the layout says it belongs');
+  assert.ok(res.terminalLogs.some(l => /EXIT 0 — Workspace clean/.test(l)));
+  assert.deepEqual(res.suggestions, []);
+
+  // Ambiguous typo (two close exports) and a name another module really exports: suggestions only.
+  const amb = [
+    { path: 'src/users.js', content: 'export function getUser() { return 1; }\nexport function getUsers() { return [1]; }\n' },
+    { path: 'src/api.js', content: 'export function fetchOrdres() { return []; }\n' },
+    { path: 'src/legacyApi.js', content: 'export function fetchOrders() { return []; }\n' },
+    { path: 'src/App.jsx', content: "import { getUsr } from './users.js';\nimport { fetchOrders } from './api.js';\nexport default function App() { return <div>{getUsr()}{fetchOrders().length}</div>; }\n" },
+  ];
+  const ambDiag = await collectWorkspaceDiagnostics(amb);
+  const ambDet = applyDeterministicRepairs(amb, ambDiag.diagnostics, ambDiag.index);
+  assert.deepEqual(ambDet.patches, [], `ambiguous targets are never auto-applied (${JSON.stringify(ambDet.patches)})`);
+  const reasons = (ambDet.suggestions || []).map(s => s.reason).join(' | ');
+  assert.match(reasons, /also close to "getUsers"/, reasons);
+  assert.match(reasons, /src\/legacyApi\.js/, reasons);
+});
+
+test('21. I10: a suggestion is applied only when the user accepts it, and the re-check reports it honestly', async () => {
+  const { applySuggestion, recheckWorkspace } = autoFixApi;
+  assert.equal(typeof applySuggestion, 'function');
+  assert.equal(typeof recheckWorkspace, 'function');
+  const files = I10_USER_FILES();
+  const diag = await collectWorkspaceDiagnostics(files);
+  const [sug] = applyDeterministicRepairs(files, diag.diagnostics, diag.index).suggestions;
+
+  const applied = applySuggestion(files, sug);
+  assert.deepEqual(applied.changedPaths, ['src/App.jsx']);
+  assert.ok(applied.files.find(f => f.path === 'src/App.jsx').content.includes('getUsers(1)'));
+
+  const edited = files.map(f => (f.path === 'src/App.jsx' ? { ...f, content: `${f.content}// edited\n` } : f));
+  assert.throws(() => applySuggestion(edited, sug), /changed since/i, 'a stale suggestion is refused');
+
+  const rc = await recheckWorkspace(applied.files, { verify: i10BrowserLikeVerify }, { accepted: [sug] });
+  assert.equal(rc.exitCode, 0, 'diagnostics are clean after the accepted change');
+  assert.doesNotMatch(rc.exitLine, /Workspace clean/, 'the user-accepted change is not reported as a clean workspace');
+  assert.match(rc.exitLine, /you accepted/i);
+  assert.match(rc.exitLine, /no acceptance test/i, 'says its behavior is not covered by an acceptance test');
+  assert.ok(rc.logs.some(l => /\[VERIFY\]/.test(l)));
+
+  const rcBroken = await recheckWorkspace(files, { verify: i10BrowserLikeVerify }, {});
+  assert.equal(rcBroken.exitCode, 1);
+  assert.equal(rcBroken.suggestions.length, 1, 're-check returns the suggestions for the current files');
 });

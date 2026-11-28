@@ -1675,6 +1675,8 @@ function isStrongNameMatch(a, b) {
   if (minLen < 3) return false;
   const d = levenshtein(s, t);
   if (maxLen >= 4 && d / maxLen <= 0.35) return true;
+  // Two adjacent letters swapped (lable <-> label): Levenshtein counts that as 2.
+  if (maxLen >= 4 && singleCharEdit(s, t)?.type === 'swap') return true;
   // Strong identical prefix + identical suffix (e.g. calcTotal <-> calculateTotal)
   let pre = 0;
   while (pre < minLen && s[pre] === t[pre]) pre++;
@@ -1751,6 +1753,225 @@ function closestExportName(name, exportedNames) {
     }
   }
   return tied ? null : best;
+}
+
+// ── Is a suggested repair a typo fix, or a different name? (I10) ─────────────────
+// "Did you mean X?" is fine as advice. Applying it on its own is only allowed when the
+// difference is a slip of the keyboard, never when X may be a different thing: getUser vs
+// getUsers (singular/plural), calc vs calculate (abbreviation), get vs set (one letter
+// changed), useAuth vs userAuth (inflection), User vs user (component vs value).
+
+// Endings that make a different word or word form rather than a typo (users, parsed,
+// parser, ready, quickly, hidden).
+const INFLECTION_TAILS = new Set(['s', 'es', 'd', 'ed', 'r', 'er', 'y', 'ly', 'ing', 'n', 'en']);
+
+/** Lower-cased words of an identifier or file name: "getUserById" -> ["get", "user", "by", "id"]. */
+export function splitNameTokens(name) {
+  return String(name || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([A-Za-z])(\d)/g, '$1 $2')
+    .replace(/(\d)([A-Za-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map(t => t.toLowerCase());
+}
+
+/** The single edit that turns `a` into `b` (swap, substitute, missing, extra), or null if there isn't exactly one. */
+function singleCharEdit(a, b) {
+  if (a === b) return null;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return null;
+  let i = 0;
+  while (i < la && i < lb && a[i] === b[i]) i++;
+  if (la === lb) {
+    if (i + 1 < la && a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2)) {
+      return { type: 'swap', index: i };
+    }
+    return a.slice(i + 1) === b.slice(i + 1) ? { type: 'substitute', index: i } : null;
+  }
+  if (la + 1 === lb) return a.slice(i) === b.slice(i + 1) ? { type: 'missing', index: i, char: b[i] } : null;
+  return a.slice(i + 1) === b.slice(i) ? { type: 'extra', index: i, char: a[i] } : null;
+}
+
+function isPluralPair(a, b) {
+  const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+  if (l === `${s}s` || l === `${s}es`) return true;
+  if (s.endsWith('y') && l === `${s.slice(0, -1)}ies`) return true;
+  if (s.endsWith('f') && l === `${s.slice(0, -1)}ves`) return true;
+  if (s.endsWith('fe') && l === `${s.slice(0, -2)}ves`) return true;
+  if (s.endsWith('man') && l === `${s.slice(0, -3)}men`) return true;
+  if (s.endsWith('is') && l === `${s.slice(0, -2)}es`) return true;
+  return (s === 'child' && l === 'children') || (s === 'person' && l === 'people')
+    || (s === 'datum' && l === 'data') || (s === 'index' && l === 'indices');
+}
+
+function classifyTokenPair(a, b) {
+  if (isPluralPair(a, b)) {
+    return { safe: false, kind: 'plural', reason: `singular/plural pair ("${a}" vs "${b}"), which usually means one item vs a list` };
+  }
+  const shorter = a.length <= b.length ? a : b;
+  const longer = shorter === a ? b : a;
+  if (longer.startsWith(shorter)) {
+    const tail = longer.slice(shorter.length);
+    if (tail.length === 1 && !INFLECTION_TAILS.has(tail) && shorter.length >= 5) {
+      return { safe: true, kind: 'typo', reason: `one letter missing at the end of "${a.length < b.length ? a : b}"` };
+    }
+    return {
+      safe: false,
+      kind: 'suffix',
+      reason: `"${longer}" adds "${tail}" to "${shorter}", which makes a different word or word form (abbreviation, inflection or suffix), not a typo`,
+    };
+  }
+  if (longer.endsWith(shorter)) {
+    return {
+      safe: false,
+      kind: 'prefix',
+      reason: `"${longer}" adds "${longer.slice(0, longer.length - shorter.length)}" in front of "${shorter}", which makes a different word`,
+    };
+  }
+  const edit = singleCharEdit(a, b);
+  if (!edit) return { safe: false, kind: 'different', reason: `"${a}" and "${b}" differ by more than one letter` };
+  if (edit.type === 'substitute') {
+    return { safe: false, kind: 'different', reason: `"${a}" and "${b}" differ by one changed character, which often makes a different word (get/set, reader/render, v2/v3)` };
+  }
+  if (edit.type === 'swap') {
+    return longer.length >= 5
+      ? { safe: true, kind: 'typo', reason: `two letters swapped ("${a}" vs "${b}")` }
+      : { safe: false, kind: 'short', reason: `"${a}" and "${b}" are too short to tell a swapped-letter typo from a different word (form/from)` };
+  }
+  return longer.length >= 4
+    ? { safe: true, kind: 'typo', reason: `one letter ${edit.type === 'missing' ? 'missing from' : 'extra in'} "${a}"` }
+    : { safe: false, kind: 'short', reason: `"${a}" and "${b}" are too short to tell a typo from a different word` };
+}
+
+/**
+ * Classify the repair `wrong` -> `candidate` (an identifier, or one path segment with `{ path: true }`).
+ * Returns { safe, kind, reason }. `safe` means a typo or case slip that keeps the code's meaning;
+ * everything else is a different name and must only ever be offered as a suggestion.
+ */
+export function classifyNameRepair(wrong, candidate, { path = false } = {}) {
+  const a = String(wrong || '');
+  const b = String(candidate || '');
+  if (!a || !b) return { safe: false, kind: 'none', reason: 'there is no candidate to compare with' };
+  if (a === b) return { safe: true, kind: 'same', reason: 'identical' };
+  if (a.toLowerCase() === b.toLowerCase()) {
+    if (!path && a[0] !== b[0]) {
+      return {
+        safe: false,
+        kind: 'case',
+        reason: `"${a}" and "${b}" differ in the case of the first letter, which usually marks a different thing (a component or class vs a value)`,
+      };
+    }
+    return { safe: true, kind: 'case-only', reason: 'only the letter case differs' };
+  }
+  const ta = splitNameTokens(a);
+  const tb = splitNameTokens(b);
+  if (ta.length !== tb.length) {
+    return {
+      safe: false,
+      kind: 'words',
+      reason: `"${b}" ${tb.length > ta.length ? 'has more' : 'has fewer'} words than "${a}" (${ta.join(' ')} vs ${tb.join(' ')}), so it names something else`,
+    };
+  }
+  const diffIdx = ta.map((t, i) => (t !== tb[i] ? i : -1)).filter(i => i >= 0);
+  if (diffIdx.length === 0) {
+    return { safe: false, kind: 'style', reason: `"${a}" and "${b}" differ in separators or capitals, which can mark different names (MAX_SIZE vs maxSize)` };
+  }
+  if (diffIdx.length > 1) {
+    return { safe: false, kind: 'different', reason: `"${a}" and "${b}" differ in ${diffIdx.length} words` };
+  }
+  return classifyTokenPair(ta[diffIdx[0]], tb[diffIdx[0]]);
+}
+
+const JS_FAMILY_EXT_RE = /^(?:m?jsx?|cjs|tsx?)$/;
+const HEADER_EXT_RE = /^(?:h|hh|hpp|hxx)$/;
+
+function splitPathExt(p) {
+  const base = p.split('/').pop() || '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return { stem: p, ext: '' };
+  return { stem: p.slice(0, p.length - (base.length - dot)), ext: base.slice(dot + 1).toLowerCase() };
+}
+
+/**
+ * Classify rewriting import `spec` (written in `fromPath`) to point at `targetPath`.
+ * Safe only when the two paths differ by a typo or case slip in one folder or file name,
+ * or by the extension within one family (.js/.jsx/.ts…, .h/.hpp…).
+ */
+export function classifyPathRepair(fromPath, spec, targetPath, { kind = 'import' } = {}) {
+  const specStr = String(spec || '');
+  const target = normalizePath(targetPath);
+  // A quoted C/C++ #include without a folder is looked up on the include path, so only the file name counts.
+  const nameOnly = kind === 'include' && !specStr.includes('/');
+  const fromDir = normalizePath(fromPath).split('/').slice(0, -1).join('/');
+  const resolvedSpec = nameOnly
+    ? specStr
+    : normalizePath(specStr.startsWith('/') ? specStr.slice(1) : `${fromDir}/${specStr}`);
+  const a = splitPathExt(resolvedSpec);
+  const b = splitPathExt(nameOnly ? (target.split('/').pop() || target) : target);
+  if (a.ext && a.ext !== b.ext) {
+    const family = e => (JS_FAMILY_EXT_RE.test(e) ? 'js' : HEADER_EXT_RE.test(e) ? 'h' : e);
+    if (family(a.ext) !== family(b.ext)) {
+      return { safe: false, kind: 'extension', reason: `"${specStr}" names a .${a.ext} file but the closest match is a .${b.ext || '(none)'} file` };
+    }
+  }
+  const segA = a.stem.split('/');
+  const segB = b.stem.split('/');
+  if (segA.length !== segB.length) {
+    return { safe: false, kind: 'folder', reason: `"${specStr}" and "${target}" are in different folders` };
+  }
+  const diffs = segA.map((s, i) => [s, segB[i]]).filter(([x, y]) => x !== y);
+  if (diffs.length === 0) return { safe: true, kind: 'extension', reason: 'only the file extension differs' };
+  if (diffs.length > 1) {
+    return { safe: false, kind: 'folder', reason: `"${specStr}" and "${target}" differ in ${diffs.length} folder or file names` };
+  }
+  const [[x, y]] = diffs;
+  const r = classifyNameRepair(x, y, { path: true });
+  return { ...r, reason: `"${x}" -> "${y}": ${r.reason}` };
+}
+
+/** Whether renaming import `imported` to the suggested export may be applied without asking. */
+function assessExportRename(imported, suggestion, namedExports, targetPath, byName) {
+  if (!suggestion) return { autoFixable: false, suggestionKind: null, autoFixReason: null };
+  const cls = classifyNameRepair(imported, suggestion);
+  if (!cls.safe) {
+    return { autoFixable: false, suggestionKind: cls.kind, autoFixReason: `"${suggestion}" is a different export: ${cls.reason}` };
+  }
+  const low = imported.toLowerCase();
+  const rivals = [...namedExports].filter(n => n !== suggestion && levenshtein(n.toLowerCase(), low) <= 2);
+  if (rivals.length) {
+    return {
+      autoFixable: false,
+      suggestionKind: 'ambiguous',
+      autoFixReason: `ambiguous: "${imported}" is also close to "${rivals[0]}"${rivals.length > 1 ? ` and ${rivals.length - 1} more` : ''} in ${targetPath}`,
+    };
+  }
+  const elsewhere = (byName.get(imported) || []).filter(s => s.exported && s.path !== targetPath);
+  if (elsewhere.length) {
+    return {
+      autoFixable: false,
+      suggestionKind: 'ambiguous',
+      autoFixReason: `"${imported}" is exported by ${elsewhere[0].path}, so the import may point at the wrong module`,
+    };
+  }
+  return { autoFixable: true, suggestionKind: cls.kind, autoFixReason: cls.reason };
+}
+
+/** Whether `import { X }` -> `import X` (the target's default export) may be applied without asking. */
+function assessDefaultImport(imported, defName, targetPath) {
+  const stem = stripFileExt(String(targetPath || '').split('/').pop() || '');
+  if (defName && defName.toLowerCase() === imported.toLowerCase()) {
+    return { defaultAutoFixable: true, defaultFixReason: `the default export is "${defName}"` };
+  }
+  if (!defName && stem.toLowerCase() === imported.toLowerCase()) {
+    return { defaultAutoFixable: true, defaultFixReason: `the file's unnamed default export is named after the file` };
+  }
+  return {
+    defaultAutoFixable: false,
+    defaultFixReason: `"${targetPath}" has no "${imported}"; its default export is ${defName ? `"${defName}"` : 'unnamed'}, so importing it as "${imported}" would use something else`,
+  };
 }
 
 function detectCircularDeps(adj, maxCycles = 25) {
@@ -1862,6 +2083,7 @@ export function buildWorkspaceIndex(filesInput) {
           ? allPaths.filter(p => /\.(h|hh|hpp|hxx)$/i.test(p))
           : allPaths;
         const match = closestWorkspaceSpecifier(path, imp.spec, candidates);
+        const pathRepair = match ? classifyPathRepair(path, imp.spec, match.targetPath, { kind: imp.kind }) : null;
         unresolvedImports.push({
           path,
           spec: imp.spec,
@@ -1870,6 +2092,9 @@ export function buildWorkspaceIndex(filesInput) {
           kind: imp.kind,
           suggestion: match?.suggestion || null,
           suggestedTarget: match?.targetPath || null,
+          autoFixable: Boolean(pathRepair?.safe),
+          suggestionKind: pathRepair?.kind || null,
+          autoFixReason: pathRepair ? (pathRepair.safe ? pathRepair.reason : `"${match.suggestion}" may be a different file: ${pathRepair.reason}`) : null,
         });
         continue;
       }
@@ -1920,6 +2145,8 @@ export function buildWorkspaceIndex(filesInput) {
                   suggestion,
                   defaultExportName: defName,
                   isDefaultMismatch,
+                  ...assessExportRename(b.imported, suggestion, targetExports.namedExports, imp.resolvedPath, byName),
+                  ...(isDefaultMismatch ? assessDefaultImport(b.imported, defName, imp.resolvedPath) : {}),
                 });
               }
             }
@@ -2246,14 +2473,18 @@ export function auditSymbolGraph(index) {
       spec: u.spec,
       suggestion: u.suggestion || null,
       suggestedTarget: u.suggestedTarget || null,
-      message: `${u.path}:${u.line}: unresolved import "${u.spec}".${u.suggestion ? ` Did you mean "${u.suggestion}"?` : ''}`,
+      autoFixable: Boolean(u.autoFixable),
+      suggestionKind: u.suggestionKind || null,
+      autoFixReason: u.autoFixReason || null,
+      message: `${u.path}:${u.line}: unresolved import "${u.spec}".${u.suggestion ? ` Did you mean "${u.suggestion}"?` : ''}${u.suggestion && !u.autoFixable && u.autoFixReason ? ` Not applied automatically: ${u.autoFixReason}.` : ''}`,
     });
   }
 
   for (const m of index.missingNamedExports || []) {
+    const notAuto = (reason) => (reason ? ` Not applied automatically: ${reason}.` : '');
     const hint = m.isDefaultMismatch
-      ? ` Target "${m.targetPath}" exports a default export${m.defaultExportName ? ` (${m.defaultExportName})` : ''} instead of named "${m.importedName}".`
-      : (m.suggestion ? ` Did you mean "${m.suggestion}"?` : '');
+      ? ` Target "${m.targetPath}" exports a default export${m.defaultExportName ? ` (${m.defaultExportName})` : ''} instead of named "${m.importedName}".${m.defaultAutoFixable ? '' : notAuto(m.defaultFixReason)}`
+      : (m.suggestion ? ` Did you mean "${m.suggestion}"?${m.autoFixable ? '' : notAuto(m.autoFixReason)}` : '');
     diagnostics.push({
       source: 'semantic',
       severity: 'error',
@@ -2268,6 +2499,11 @@ export function auditSymbolGraph(index) {
       suggestion: m.suggestion || null,
       defaultExportName: m.defaultExportName || null,
       isDefaultMismatch: Boolean(m.isDefaultMismatch),
+      autoFixable: Boolean(m.autoFixable),
+      suggestionKind: m.suggestionKind || null,
+      autoFixReason: m.autoFixReason || null,
+      defaultAutoFixable: Boolean(m.defaultAutoFixable),
+      defaultFixReason: m.defaultFixReason || null,
       message: `${m.path}:${m.line}: "${m.targetPath}" has no named export "${m.importedName}".${hint}`,
     });
   }

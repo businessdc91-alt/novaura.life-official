@@ -5,11 +5,17 @@
 //   2. Workspace Semantic Symbol Index tab lists real JS/JSX/CSS symbols & instant search filters live
 //   3. Clicking a symbol jumps to its file in CodePane & Find References lists cross-file call/JSX/import sites
 //   4. Auto-Fix Terminal dock detects all 3 cross-file compile/import/export errors (EXIT 1)
-//   5. Clicking "Run Auto-Fix Loop" autonomously diagnoses, patches all 3 files & re-verifies clean EXIT 0
-//   6. Visual Inline Diff & Checkpoint Timeline in CodePane shows real +/- line diffs for each fix
-//   7. Clicking "Revert Checkpoint" rolls back cleanly (errors return), then re-running Auto-Fix + "Accept Fix"
-//      persists clean fixed files & Dexie checkpoints in real IndexedDB with zero static issues
-//   8. Zero uncaught browser page errors across the entire E2E run
+//   5. "Run Auto-Fix Loop" (Offline Deterministic) fixes the two meaning-preserving bugs (path typo,
+//      EOF brace), saves them, and does NOT rename calcOrderTotal -> calculateOrderTotal (an
+//      abbreviation, i.e. a different name): it offers it as a suggestion and ends EXIT 1 (I10)
+//   6. "Apply suggestion" applies it, re-runs every check and reports EXIT 0 as a change the user
+//      accepted — not "Workspace clean"
+//   7. Visual Inline Diff & Checkpoint Timeline in CodePane shows real +/- line diffs for each fix
+//   8. "Revert Checkpoint" rolls back cleanly (errors return); re-running Auto-Fix + accepting the
+//      suggestion persists the fixed files & Dexie checkpoints in real IndexedDB
+//   9. Zero uncaught browser page errors across the entire E2E run
+// The run never sends inference to a model server: it uses Offline Deterministic mode and blocks the
+// local model ports in the browser.
 
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -83,8 +89,42 @@ const typeInto = async (sel, value) => {
   await sleep(200);
 };
 
+const selectValue = async (sel, value) => {
+  await b.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(sel)});
+    if (!el) throw new Error('Select not found: ' + ${JSON.stringify(sel)});
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await sleep(200);
+};
+
+const exitState = () => b.evaluate(`(() => ({
+  badge: document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText?.trim() || '',
+  exitLines: (document.querySelector('[data-testid="cybeni-autofix-terminal"]')?.innerText || '').split('\\n').filter(l => /\\[EXIT\\]/.test(l)),
+  term: document.querySelector('[data-testid="cybeni-autofix-terminal"]')?.innerText || '',
+  diags: document.querySelectorAll('[data-testid="cybeni-diag-item"]').length,
+  suggestions: [...document.querySelectorAll('[data-testid="cybeni-autofix-suggestion"]')].map(el => el.innerText.replace(/\\s+/g, ' ').trim()),
+}))()`);
+
+const projectFiles = () => b.evaluate(`(async () => {
+  const docs = await window.__sovereignDb.documents.where('path').startsWith('/projects/cybeni/invoice-bug-lab/').toArray();
+  const byName = Object.fromEntries(docs.map(d => [d.path.replace('/projects/cybeni/invoice-bug-lab/', ''), d.content]));
+  const cps = await window.__sovereignDb.cybeni_checkpoints.where('project').equals('invoice-bug-lab').count();
+  return {
+    checkpoints: cps,
+    appFixed: String(byName['src/App.jsx'] || '').includes('./components/InvoiceCard.jsx'),
+    invoiceRenamed: String(byName['src/components/InvoiceCard.jsx'] || '').includes('calculateOrderTotal'),
+    pricingClosed: String(byName['src/utils/pricing.js'] || '').trim().endsWith('}'),
+  };
+})()`);
+
 try {
   const baseErrs = b.errors.length;
+  // Never let the smoke reach a local model server (LM Studio / Ollama / the built-in router).
+  await b.send('Network.enable');
+  await b.send('Network.setBlockedURLs', { urls: ['*:1234/*', '*:11434/*', '*:39281/*'] });
 
   await b.navigate(`${URL.replace(/\/?$/, '/')}scripts/smoke/pillar5-cybeni-autofix.html`);
   const booted = await b.waitFor(
@@ -156,28 +196,49 @@ try {
   await sleep(250);
   await b.screenshot(join(OUT, 'p5_2_broken_diagnostics.png'));
 
-  // 5. Run Autonomous Auto-Fix Loop -> wait for clean EXIT 0
+  // 5. Run the loop offline: the path typo and the EOF brace are fixed and saved; the
+  //    calcOrderTotal -> calculateOrderTotal rename (an abbreviation, a different name) is only offered.
+  await selectValue('[data-testid="cybeni-autofix-mode"]', 'deterministic');
   await clickSel('[data-testid="cybeni-autofix-run-btn"]');
-  const fixedClean = await b.waitFor(
+  const firstRunDone = await b.waitFor(
+    `/^EXIT [012]/.test(document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText || '')`,
+    35000
+  );
+  await sleep(600);
+  const run1 = await exitState();
+  const saved1 = await projectFiles();
+  const lastExit1 = run1.exitLines[run1.exitLines.length - 1] || '';
+  check(
+    '5. Auto-Fix applies only meaning-preserving fixes, offers the rename as a suggestion and ends EXIT 1 (never "Workspace clean")',
+    firstRunDone && run1.badge.startsWith('EXIT 1') && /suggestion/i.test(lastExit1) && !/Workspace clean/.test(run1.term)
+      && /\[SUGGEST\][^\n]*calcOrderTotal[^\n]*calculateOrderTotal/.test(run1.term)
+      && run1.suggestions.length === 1 && saved1.appFixed && saved1.pricingClosed && !saved1.invoiceRenamed,
+    JSON.stringify({ badge: run1.badge, lastExit1, suggestions: run1.suggestions, diags: run1.diags, saved1 })
+  );
+  await b.screenshot(join(OUT, 'p5_3a_suggestion_offered.png'));
+
+  // 6. The user accepts the suggestion: it is applied and saved, every check re-runs, and the exit
+  //    line says it was the user's change.
+  await clickSel('[data-testid="cybeni-suggestion-apply"]');
+  const acceptedClean = await b.waitFor(
     `(() => {
-      const exit = document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText || '';
+      const badge = document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText || '';
       const term = document.querySelector('[data-testid="cybeni-autofix-terminal"]')?.innerText || '';
-      return exit.includes('EXIT 0') && term.includes('EXIT 0');
+      return badge.startsWith('EXIT 0') && /you accepted/.test(term) && document.querySelectorAll('[data-testid="cybeni-diag-item"]').length === 0;
     })()`,
     35000
   );
-  const runSummary = await b.evaluate(`(() => ({
-    exit: document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText?.trim() || '',
-    termLines: (document.querySelector('[data-testid="cybeni-autofix-terminal"]')?.innerText || '').split('\\n').filter(Boolean).length,
-    remainingDiags: document.querySelectorAll('[data-testid="cybeni-diag-item"]').length,
-  }))()`);
+  await sleep(400);
+  const run2 = await exitState();
+  const saved2 = await projectFiles();
+  const lastExit2 = run2.exitLines[run2.exitLines.length - 1] || '';
   check(
-    '5. Autonomous Auto-Fix Loop diagnoses, patches all 3 cross-file bugs & verifies clean EXIT 0',
-    fixedClean && runSummary.exit.includes('EXIT 0') && runSummary.remainingDiags === 0,
-    JSON.stringify(runSummary)
+    '6. Applying the accepted suggestion re-checks to EXIT 0 and reports it as the user\'s change, not "Workspace clean"',
+    acceptedClean && /you accepted/.test(lastExit2) && !/Workspace clean/.test(lastExit2) && saved2.invoiceRenamed && run2.suggestions.length === 0,
+    JSON.stringify({ badge: run2.badge, lastExit2, saved2 })
   );
 
-  // 6. Verify Visual Inline Diff & Checkpoint Timeline in CodePane
+  // 7. Verify Visual Inline Diff & Checkpoint Timeline in CodePane
   const diffAndTimeline = await b.waitFor(
     `!!document.querySelector('[data-testid="cybeni-checkpoint-timeline"]') && !!document.querySelector('[data-testid="cybeni-inline-diff"]')`,
     10000
@@ -194,57 +255,54 @@ try {
     };
   })()`);
   check(
-    '6. Visual Inline Diff & Checkpoint Timeline displays round checkpoints & real +/- code diffs',
+    '7. Visual Inline Diff & Checkpoint Timeline displays round checkpoints & real +/- code diffs',
     diffAndTimeline && diffStats.checkpointCount >= 2 && diffStats.hasAdditions,
     JSON.stringify(diffStats)
   );
   await sleep(350);
   await b.screenshot(join(OUT, 'p5_3_autofix_exit0_inline_diff.png'));
 
-  // 7. Test Revert Checkpoint (rolls back bugs -> diagnostics reappear), then re-run Auto-Fix & Accept Fix
+  // 8. Revert Round 1 (rolls back to the buggy baseline -> diagnostics reappear), then re-run
+  //    Auto-Fix and accept the suggestion again.
+  await clickSel('[data-testid="cybeni-cp-cp_1"]');
   await clickSel('[data-testid="cybeni-cp-revert"]');
   const revertedBack = await b.waitFor(
     `document.querySelectorAll('[data-testid="cybeni-diag-item"]').length >= 2`,
     10000
   );
   const afterRevertCount = await b.evaluate(`document.querySelectorAll('[data-testid="cybeni-diag-item"]').length`);
+  const afterRevert = await projectFiles();
 
-  // Re-run Auto-Fix to clean EXIT 0 and click Accept Fix
   await clickSel('[data-testid="cybeni-autofix-run-btn"]');
+  const reRun = await b.waitFor(
+    `/^EXIT [012]/.test(document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText || '') && document.querySelectorAll('[data-testid="cybeni-autofix-suggestion"]').length === 1`,
+    35000
+  );
+  await sleep(400);
+  await clickSel('[data-testid="cybeni-suggestion-apply"]');
   const reFixed = await b.waitFor(
     `(() => {
-      const exit = document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText || '';
-      return exit.includes('EXIT 0') && document.querySelectorAll('[data-testid="cybeni-diag-item"]').length === 0;
+      const badge = document.querySelector('[data-testid="cybeni-autofix-exit"]')?.innerText || '';
+      return badge.startsWith('EXIT 0') && document.querySelectorAll('[data-testid="cybeni-diag-item"]').length === 0;
     })()`,
     35000
   );
-  await sleep(250);
-  await clickSel('[data-testid="cybeni-cp-accept"]');
   await sleep(400);
 
-  // Verify real IndexedDB persistence (clean fixed files + saved checkpoints)
-  const persisted = await b.evaluate(`(async () => {
-    const docs = await window.__sovereignDb.documents.where('path').startsWith('/projects/cybeni/invoice-bug-lab/').toArray();
-    const byName = Object.fromEntries(docs.map(d => [d.path.replace('/projects/cybeni/invoice-bug-lab/', ''), d.content]));
-    const cps = await window.__sovereignDb.cybeni_checkpoints.where('project').equals('invoice-bug-lab').count();
-    return {
-      checkpoints: cps,
-      appFixed: String(byName['src/App.jsx'] || '').includes('./components/InvoiceCard.jsx'),
-      invoiceFixed: String(byName['src/components/InvoiceCard.jsx'] || '').includes('calculateOrderTotal'),
-      pricingClosed: String(byName['src/utils/pricing.js'] || '').trim().endsWith('}'),
-    };
-  })()`);
+  // Verify real IndexedDB persistence (fixed files + saved checkpoints)
+  const persisted = await projectFiles();
   check(
-    '7. Checkpoint Revert restores buggy baseline & Re-Fix + Accept persists verified code + checkpoints in IndexedDB',
-    revertedBack && afterRevertCount >= 2 && reFixed && persisted.checkpoints >= 2 && persisted.appFixed && persisted.invoiceFixed && persisted.pricingClosed,
-    JSON.stringify({ afterRevertCount, ...persisted })
+    '8. Checkpoint Revert restores buggy baseline & re-fix + accepted suggestion persists the code + checkpoints in IndexedDB',
+    revertedBack && afterRevertCount >= 2 && !afterRevert.appFixed && reRun && reFixed
+      && persisted.checkpoints >= 2 && persisted.appFixed && persisted.invoiceRenamed && persisted.pricingClosed,
+    JSON.stringify({ afterRevertCount, afterRevert, ...persisted })
   );
   await sleep(300);
   await b.screenshot(join(OUT, 'p5_4_accepted_clean_preview.png'));
 
-  // 8. Zero uncaught browser page errors
+  // 9. Zero uncaught browser page errors
   const newErrs = b.errors.slice(baseErrs);
-  check('8. Zero uncaught browser page errors across Cybeni Semantic Index & Auto-Fix E2E', newErrs.length === 0, newErrs.join(' | '));
+  check('9. Zero uncaught browser page errors across Cybeni Semantic Index & Auto-Fix E2E', newErrs.length === 0, newErrs.join(' | '));
 } finally {
   await b.close();
   if (viteProc && !viteProc.killed) viteProc.kill('SIGTERM');

@@ -19,11 +19,15 @@ function formatTimestamp(ts) {
 
 function classifyTerminalLine(entry) {
   const text = typeof entry === 'string' ? entry : String(entry?.text || entry?.message || '');
-  const tagMatch = /\[(CHECK|DIAG|PATCH|VERIFY|CHECKPOINT|EXIT|WARN|ERR|ERROR)\]/i.exec(text);
+  const tagMatch = /\[(CHECK|DIAG|PATCH|VERIFY|CHECKPOINT|EXIT|WARN|ERR|ERROR|SUGGEST)\]/i.exec(text);
   const tag = (entry?.tag || tagMatch?.[1] || '').toUpperCase();
   let cls = 'text-slate-300';
   if (tag === 'EXIT') {
-    cls = /exit\s+0|ok|clean/i.test(text) ? 'text-emerald-300 font-semibold' : 'text-rose-300 font-semibold';
+    // Colour by the exit code itself: "EXIT 2 — … 0 errors" must not read as green.
+    const code = /exit\s+(\d+)/i.exec(text)?.[1];
+    cls = code === '0' ? 'text-emerald-300 font-semibold' : code === '2' ? 'text-amber-300 font-semibold' : 'text-rose-300 font-semibold';
+  } else if (tag === 'SUGGEST') {
+    cls = 'text-amber-200';
   } else if (tag === 'ERR' || tag === 'ERROR' || tag === 'DIAG') {
     cls = /0\s+err|clean|resolved/i.test(text) ? 'text-emerald-300' : 'text-rose-300';
   } else if (tag === 'PATCH') {
@@ -72,6 +76,7 @@ export default function PreviewPane({
   autoFixState = null,
   onRunAutoFix = null,
   onStopAutoFix = null,
+  onApplySuggestion = null,
   onJumpToDiagnostic = null,
   onInspectCheckpoint = null,
   autoFixMode = 'auto',
@@ -172,9 +177,13 @@ export default function PreviewPane({
     ? { label: 'RUNNING', cls: 'border-cyan-500/60 bg-cyan-950/70 text-cyan-200' }
     : autoFixState?.exitCode === 0
       ? { label: 'EXIT 0', cls: 'border-emerald-500/60 bg-emerald-950/70 text-emerald-300' }
-      : typeof autoFixState?.exitCode === 'number'
-        ? { label: `EXIT ${autoFixState.exitCode}`, cls: 'border-rose-500/60 bg-rose-950/70 text-rose-300' }
-        : { label: 'IDLE', cls: 'border-slate-700 bg-slate-900 text-slate-400' };
+      : autoFixState?.exitCode === 2
+        ? { label: 'EXIT 2 · REVIEW', cls: 'border-amber-500/60 bg-amber-950/70 text-amber-300' }
+        : typeof autoFixState?.exitCode === 'number'
+          ? { label: `EXIT ${autoFixState.exitCode}`, cls: 'border-rose-500/60 bg-rose-950/70 text-rose-300' }
+          : { label: 'IDLE', cls: 'border-slate-700 bg-slate-900 text-slate-400' };
+  // I10: fixes that may change behavior wait here until the user accepts one.
+  const autoFixSuggestions = Array.isArray(autoFixState?.suggestions) ? autoFixState.suggestions : [];
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-slate-950">
@@ -590,6 +599,47 @@ export default function PreviewPane({
 
             <div className="w-[42%] flex flex-col min-h-0 bg-slate-950/80">
               <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1 space-y-1">
+                {autoFixSuggestions.length > 0 && (
+                  <div data-testid="cybeni-autofix-suggestions" className="space-y-1 pb-1">
+                    <div className="text-[9.5px] uppercase tracking-wider text-amber-400/90 font-semibold px-0.5">
+                      Suggestions — not applied ({autoFixSuggestions.length})
+                    </div>
+                    {autoFixSuggestions.map(s => (
+                      <div
+                        key={s.id}
+                        data-testid="cybeni-autofix-suggestion"
+                        data-suggestion-id={s.id}
+                        className="p-1.5 rounded border border-amber-700/50 bg-amber-950/20 space-y-1"
+                      >
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          <span className="font-mono text-cyan-300 truncate">{s.path}{s.line ? `:${s.line}` : ''}</span>
+                          {s.code && (
+                            <span className="ml-auto px-1 rounded bg-slate-950 text-slate-400 border border-slate-800 text-[9px] shrink-0">{s.code}</span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] text-slate-100 leading-snug">{s.title}</div>
+                        <div className="text-[10px] text-amber-200/90 leading-snug">{s.reason}</div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            data-testid="cybeni-suggestion-apply"
+                            onClick={() => onApplySuggestion?.(s)}
+                            disabled={!onApplySuggestion || isRunningAutoFix}
+                            className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-700/40 border border-amber-500/50 text-amber-100 hover:bg-amber-700/60 disabled:opacity-40"
+                            title="Apply this change to the project (a checkpoint is saved first), then re-run every check"
+                          >
+                            Apply suggestion
+                          </button>
+                          <button
+                            onClick={() => onJumpToDiagnostic?.({ path: s.path, line: s.line, column: 1 })}
+                            className="px-2 py-0.5 rounded text-[10px] border border-slate-700 text-slate-300 hover:text-white"
+                          >
+                            Show
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="text-[9.5px] uppercase tracking-wider text-slate-500 font-semibold px-0.5">
                   Diagnostics ({diagnostics?.length || 0})
                 </div>
