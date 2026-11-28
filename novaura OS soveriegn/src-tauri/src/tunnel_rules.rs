@@ -1212,6 +1212,155 @@ pub fn decide_mark_paid(current_status: &str, expected_gross_cents: i64, paid_am
     MarkPaidDecision::Apply
 }
 
+// ── I2 / N2: abuse limits (rate limit, order-queue eviction, connection admission) ──────────
+
+/// Checkout creation: a burst of 10, then 10 per minute, per client.
+pub const CHECKOUT_RATE_BURST: u32 = 10;
+pub const CHECKOUT_RATE_PER_MINUTE: u32 = 10;
+/// Sandbox confirm: a burst of 5, then 5 per minute, per client.
+pub const CONFIRM_RATE_BURST: u32 = 5;
+pub const CONFIRM_RATE_PER_MINUTE: u32 = 5;
+/// Distinct clients tracked per limiter (memory bound).
+pub const RATE_LIMIT_MAX_CLIENTS: usize = 4096;
+/// Sandbox test orders waiting to sync. They carry no money, so the bound is small and separate.
+pub const MAX_PENDING_SANDBOX_ORDERS: usize = 25;
+/// Concurrent connections one LAN client may hold, plus how many more may wait for a slot.
+pub const MAX_CONNS_PER_IP: usize = 8;
+pub const MAX_QUEUED_CONNS_PER_IP: usize = 24;
+/// Request headers must arrive within this many seconds of a connection being served.
+pub const HEADER_READ_TIMEOUT_SECS: u64 = 5;
+
+/// Per-client token bucket. `check` returns `Err(retry_after_secs)` when the client is over its
+/// rate. The table never holds more than `max_keys` clients: refilled (idle) buckets are dropped
+/// first, then the least recently seen one.
+#[derive(Debug)]
+pub struct RateLimiter {
+    capacity: f64,
+    refill_per_ms: f64,
+    max_keys: usize,
+    buckets: HashMap<String, (f64, u64)>,
+}
+
+impl RateLimiter {
+    pub fn new(burst: u32, per_minute: u32, max_keys: usize) -> Self {
+        Self {
+            capacity: f64::from(burst.max(1)),
+            refill_per_ms: f64::from(per_minute.max(1)) / 60_000.0,
+            max_keys: max_keys.max(1),
+            buckets: HashMap::new(),
+        }
+    }
+
+    pub fn tracked_keys(&self) -> usize {
+        self.buckets.len()
+    }
+
+    fn refilled(&self, tokens: f64, last_ms: u64, now_ms: u64) -> f64 {
+        let elapsed = now_ms.saturating_sub(last_ms) as f64;
+        (tokens + elapsed * self.refill_per_ms).min(self.capacity)
+    }
+
+    pub fn check(&mut self, key: &str, now_ms: u64) -> Result<(), u64> {
+        if !self.buckets.contains_key(key) && self.buckets.len() >= self.max_keys {
+            let cap = self.capacity;
+            let full: Vec<String> = self
+                .buckets
+                .iter()
+                .filter(|(_, (t, last))| self.refilled(*t, *last, now_ms) >= cap)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in full {
+                self.buckets.remove(&k);
+            }
+            while self.buckets.len() >= self.max_keys {
+                let oldest = self
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        self.buckets.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        let (tokens, last) = self.buckets.get(key).copied().unwrap_or((self.capacity, now_ms));
+        let available = self.refilled(tokens, last, now_ms);
+        if available >= 1.0 {
+            self.buckets.insert(key.to_string(), (available - 1.0, now_ms));
+            Ok(())
+        } else {
+            self.buckets.insert(key.to_string(), (available, now_ms));
+            let wait_ms = ((1.0 - available) / self.refill_per_ms).ceil() as u64;
+            Err(wait_ms.div_ceil(1000).max(1))
+        }
+    }
+}
+
+/// The key a request is rate-limited under. Forwarded-client headers are trusted ONLY from a
+/// loopback peer — cloudflared or the merchant's own reverse proxy, which carry every public buyer
+/// over loopback. `CF-Connecting-IP` (set by Cloudflare's edge) wins; otherwise the LAST
+/// `X-Forwarded-For` hop (the one the local proxy appended). A LAN peer is keyed by its own address.
+pub fn rate_limit_client_key(peer: std::net::IpAddr, headers: &HashMap<String, String>) -> String {
+    if peer.is_loopback() {
+        let parsed = |v: &str| v.trim().parse::<std::net::IpAddr>().ok();
+        if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| parsed(v)) {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(parsed)
+        {
+            return ip.to_string();
+        }
+    }
+    peer.to_string()
+}
+
+/// What the order-queue eviction looks at.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderSlotView<'a> {
+    pub synced: bool,
+    pub status: &'a str,
+    pub payment_mode: &'a str,
+}
+
+/// Pick the order to drop when the in-memory queue is full, oldest first within each class:
+/// 1. already synced into Commerce Studio;
+/// 2. unpaid review-page orders (no gateway session, so they can never be paid);
+/// 3. unsynced sandbox test orders (no payment taken);
+/// 4. unpaid gateway sessions.
+/// A paid order that has not synced yet is NEVER chosen: `None` means refuse new checkouts.
+pub fn choose_order_to_evict(orders: &[OrderSlotView<'_>]) -> Option<usize> {
+    let classes: [&dyn Fn(&OrderSlotView<'_>) -> bool; 4] = [
+        &|o| o.synced,
+        &|o| o.status == "AWAITING_PAYMENT" && o.payment_mode != "live_gateway",
+        &|o| o.payment_mode == "local_sandbox_test" && o.status != PAID_ORDER_STATUS,
+        &|o| o.status == "AWAITING_PAYMENT",
+    ];
+    classes.iter().find_map(|class| orders.iter().position(|o| class(o)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnAdmission {
+    Admit,
+    Reject,
+}
+
+/// `in_flight_for_ip` counts this client's served AND waiting connections. Loopback peers are
+/// cloudflared or the merchant's own reverse proxy (all public buyers share that address, and both
+/// buffer request headers), so they are bounded only by the server-wide caps.
+pub fn conn_admission(in_flight_for_ip: usize, is_loopback: bool) -> ConnAdmission {
+    if is_loopback || in_flight_for_ip < MAX_CONNS_PER_IP + MAX_QUEUED_CONNS_PER_IP {
+        ConnAdmission::Admit
+    } else {
+        ConnAdmission::Reject
+    }
+}
+
 /// Escape untrusted text safely for HTML responses (receipts / review pages).
 pub fn escape_html_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());

@@ -355,12 +355,82 @@ function renderReturnHtml(paid, orderId) {
 </head><body><div class="box"><div class="pill" data-testid="receipt-order-id">${escapeHtml(orderId || 'SOVEREIGN COMMERCE')}</div><h1>${title}</h1><p style="color:#94a3b8;font-size:14px">Your order has been securely synced to Sovereign Commerce Studio.</p></div></body></html>`;
 }
 
+// Token bucket per client (mirrors tunnel_rules.rs RateLimiter): `check` returns 0 when allowed,
+// otherwise the Retry-After seconds. The table is bounded to `maxKeys` clients.
+export function createRateLimiter({ burst = 10, perMinute = 10, maxKeys = 4096 } = {}) {
+  const capacity = Math.max(1, burst);
+  const refillPerMs = Math.max(1, perMinute) / 60_000;
+  const buckets = new Map();
+  const refilled = (b, now) => Math.min(capacity, b.tokens + Math.max(0, now - b.last) * refillPerMs);
+  return {
+    size: () => buckets.size,
+    check(key, now = Date.now()) {
+      if (!buckets.has(key) && buckets.size >= maxKeys) {
+        for (const [k, b] of buckets) if (refilled(b, now) >= capacity) buckets.delete(k);
+        while (buckets.size >= maxKeys) {
+          let oldestKey = null;
+          let oldest = Infinity;
+          for (const [k, b] of buckets) if (b.last < oldest) { oldest = b.last; oldestKey = k; }
+          buckets.delete(oldestKey);
+        }
+      }
+      const b = buckets.get(key) || { tokens: capacity, last: now };
+      const available = refilled(b, now);
+      if (available >= 1) {
+        buckets.set(key, { tokens: available - 1, last: now });
+        return 0;
+      }
+      buckets.set(key, { tokens: available, last: now });
+      return Math.max(1, Math.ceil((1 - available) / refillPerMs / 1000));
+    },
+  };
+}
+
+const isIpLiteral = (v) => typeof v === 'string' && (/^\d{1,3}(\.\d{1,3}){3}$/.test(v) || (/^[0-9a-f:]+$/i.test(v) && v.includes(':')));
+
+// Forwarded-client headers are trusted only from a loopback peer (cloudflared / own reverse proxy).
+export function rateLimitClientKey(remoteAddress, headers = {}) {
+  const peer = String(remoteAddress || '').replace(/^::ffff:/, '');
+  const loopback = peer === '127.0.0.1' || peer === '::1' || peer.startsWith('127.');
+  if (loopback) {
+    const cfIp = String(headers['cf-connecting-ip'] || '').trim();
+    if (isIpLiteral(cfIp)) return cfIp;
+    const xff = String(headers['x-forwarded-for'] || '').split(',').pop().trim();
+    if (isIpLiteral(xff)) return xff;
+  }
+  return peer || 'unknown';
+}
+
+// Mirrors tunnel_rules.rs choose_order_to_evict: synced -> unpaid review-page -> sandbox tests ->
+// unpaid gateway sessions. A paid order that has not synced yet is never chosen (-1).
+export function chooseOrderToEvict(orders) {
+  const classes = [
+    (o) => o.synced,
+    (o) => o.status === 'AWAITING_PAYMENT' && o.paymentMode !== 'live_gateway',
+    (o) => o.paymentMode === 'local_sandbox_test' && o.status !== 'PAID_WEBHOOK_VERIFIED',
+    (o) => o.status === 'AWAITING_PAYMENT',
+  ];
+  for (const cls of classes) {
+    const idx = orders.findIndex(cls);
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
+
+const QUEUE_FULL_ERROR = 'This store is not taking new checkouts right now: paid orders are waiting to sync to Commerce Studio.';
+
 export function createLiveCommerceServer({
   host = '127.0.0.1',
   port = 0,
   adminToken = '',
   publicUrl = '',
+  maxStoredOrders = MAX_STORED_ORDERS,
+  maxPendingSandboxOrders = 25,
+  checkoutRateBurst = 10,
+  confirmRateBurst = 5,
 } = {}) {
+  const checkoutLimiter = createRateLimiter({ burst: checkoutRateBurst, perMinute: 10 });
+  const confirmLimiter = createRateLimiter({ burst: confirmRateBurst, perMinute: 5 });
   // Always require a strong admin token — generate a 48-hex ephemeral token if unset (never open unauthenticated admin)
   const resolvedAdminToken =
     String(adminToken || process.env.ADMIN_SYNC_TOKEN || '').trim() ||
@@ -399,16 +469,32 @@ export function createLiveCommerceServer({
     seenWebhookQueue.push(dedupKey);
   };
 
+  const orderQueueHasRoom = () => state.orders.length < maxStoredOrders || chooseOrderToEvict(state.orders) !== -1;
+
+  // Never drops a paid, unsynced order: when only those remain, the new order is refused (false).
   const pushOrderBounded = (order) => {
-    if (state.orders.length >= MAX_STORED_ORDERS) {
-      const syncedIdx = state.orders.findIndex((o) => o.synced);
-      if (syncedIdx !== -1) state.orders.splice(syncedIdx, 1);
-      else {
-        const unpaidIdx = state.orders.findIndex((o) => o.status === 'AWAITING_PAYMENT');
-        state.orders.splice(unpaidIdx !== -1 ? unpaidIdx : 0, 1);
-      }
+    while (state.orders.length >= maxStoredOrders) {
+      const idx = chooseOrderToEvict(state.orders);
+      if (idx === -1) return false;
+      state.orders.splice(idx, 1);
     }
     state.orders.push(order);
+    return true;
+  };
+
+  const pendingSandboxOrders = () =>
+    state.orders.filter((o) => !o.synced && o.paymentMode === 'local_sandbox_test' && o.status === SANDBOX_HOLD_STATUS).length;
+
+  const sendRateLimited = (res, retryAfter, what) => {
+    if (res.headersSent) return;
+    const buf = Buffer.from(JSON.stringify({ error: `Too many ${what} from this address. Try again in ${retryAfter} s.`, retryAfterSecs: retryAfter }), 'utf8');
+    res.writeHead(429, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(buf.length),
+      'Retry-After': String(retryAfter),
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(buf);
   };
 
   const orderToken = (id) =>
@@ -702,6 +788,12 @@ export function createLiveCommerceServer({
       const mCheckout = pathname.match(/^\/api\/stores\/([a-z0-9-]+)\/checkout$/);
       if (method === 'POST' && mCheckout) {
         assertSameOriginJsonPost(req);
+        const checkoutRetry = checkoutLimiter.check(rateLimitClientKey(req.socket?.remoteAddress, req.headers));
+        if (checkoutRetry) {
+          pushEvent('rate_limited', 'POST', pathname, 429, 'Checkout rate limit');
+          return sendRateLimited(res, checkoutRetry, 'checkouts');
+        }
+        if (!orderQueueHasRoom()) return sendJson(res, 503, { error: QUEUE_FULL_ERROR }, corsHeaders);
         const store = state.stores.get(mCheckout[1]);
         if (!store) return sendJson(res, 404, { error: 'Store not found' }, corsHeaders);
         const body = parseJsonBody(await readRawBodyBuffer(req, MAX_PUBLIC_BODY_BYTES));
@@ -792,7 +884,7 @@ export function createLiveCommerceServer({
           confirmedVia: 'checkout_initiated',
           synced: false,
         };
-        pushOrderBounded(order);
+        if (!pushOrderBounded(order)) return sendJson(res, 503, { error: QUEUE_FULL_ERROR }, corsHeaders);
         state.telemetry.checkoutsStarted += 1;
         pushEvent('checkout', 'POST', pathname, 200, `Checkout ${orderId} (${rail}, $${(grossCents / 100).toFixed(2)})`);
         return sendJson(
@@ -807,6 +899,8 @@ export function createLiveCommerceServer({
       const mConfirm = pathname.match(/^\/api\/stores\/([a-z0-9-]+)\/confirm-local$/);
       if (method === 'POST' && mConfirm) {
         assertSameOriginJsonPost(req);
+        const confirmRetry = confirmLimiter.check(rateLimitClientKey(req.socket?.remoteAddress, req.headers));
+        if (confirmRetry) return sendRateLimited(res, confirmRetry, 'sandbox confirmations');
         const store = state.stores.get(mConfirm[1]);
         if (!store?.allowLocalTestCheckout || sandboxForbidden()) {
           return sendJson(res, 403, { error: 'Local sandbox test confirmation is disabled.' }, corsHeaders);
@@ -822,6 +916,14 @@ export function createLiveCommerceServer({
             res,
             409,
             { error: 'Order has already been confirmed or paid; confirmation token is single-use.' },
+            corsHeaders
+          );
+        }
+        if (pendingSandboxOrders() >= maxPendingSandboxOrders) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many sandbox test orders are waiting to sync. Open Commerce Studio to sync them first.' },
             corsHeaders
           );
         }

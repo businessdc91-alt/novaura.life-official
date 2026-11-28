@@ -16,6 +16,7 @@ import { buildStandaloneStorefrontHtml } from './storefrontBuilder.js';
 import {
   listStores,
   processOrderThroughGuardrails,
+  pruneSandboxTestOrders,
   savePaymentRailSettings,
   saveStore,
 } from './commerceStoreService.js';
@@ -561,6 +562,7 @@ export async function syncIncomingTunnelOrders({
 
   const syncedIds = [];
   const committed = [];
+  const sandboxStoreIds = new Set();
 
   for (const incoming of pendingOrders) {
     if (!incoming?.id || incoming.status === 'AWAITING_PAYMENT') {
@@ -624,9 +626,15 @@ export async function syncIncomingTunnelOrders({
       });
       committed.push(result.order);
       syncedIds.push(incoming.id);
+      if (isSandboxOrder) sandboxStoreIds.add(targetStore.id);
     } finally {
       inFlightOrderIds.delete(incoming.id);
     }
+  }
+
+  // I2: sandbox test orders are capped per store so they can never flood Commerce Studio.
+  for (const storeId of sandboxStoreIds) {
+    await pruneSandboxTestOrders(storeId).catch(() => 0);
   }
 
   if (syncedIds.length > 0) {

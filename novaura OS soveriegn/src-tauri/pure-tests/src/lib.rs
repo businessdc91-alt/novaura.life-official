@@ -424,6 +424,93 @@ mod tunnel_fix_wave_tests {
             assert!(validate_public_origin_for_mode(LocalOnly, bad).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn i2_rate_limiter_allows_a_burst_then_429s_refills_and_stays_bounded() {
+        // 10 checkouts at once, then 10 per minute, per client.
+        let mut rl = RateLimiter::new(10, 10, 4);
+        let t0 = 1_000_000u64;
+        for i in 0..10 {
+            assert!(rl.check("1.2.3.4", t0 + i).is_ok(), "burst request {i}");
+        }
+        let retry = rl.check("1.2.3.4", t0 + 10).unwrap_err();
+        assert!((1..=6).contains(&retry), "Retry-After seconds, got {retry}");
+        // Another client is unaffected.
+        assert!(rl.check("5.6.7.8", t0 + 10).is_ok());
+        // One token back after 6 s.
+        assert!(rl.check("1.2.3.4", t0 + 6_100).is_ok());
+        assert!(rl.check("1.2.3.4", t0 + 6_200).is_err());
+        // Never more than max_keys buckets, even under a spray of client keys.
+        for i in 0..1000u64 {
+            let _ = rl.check(&format!("10.0.{}.{}", i / 256, i % 256), t0 + 7_000 + i);
+            assert!(rl.tracked_keys() <= 4);
+        }
+        // 2600 junk checkouts from one client: only the burst gets through.
+        let mut flood = RateLimiter::new(10, 10, 4096);
+        let accepted = (0..2600u64).filter(|i| flood.check("9.9.9.9", t0 + i).is_ok()).count();
+        assert!(accepted <= 11, "accepted {accepted}");
+    }
+
+    #[test]
+    fn i2_client_key_trusts_forwarded_headers_only_from_a_loopback_proxy() {
+        use std::collections::HashMap;
+        use std::net::IpAddr;
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+        let mut h = HashMap::new();
+        assert_eq!(rate_limit_client_key(lo, &h), "127.0.0.1");
+        h.insert("x-forwarded-for".to_string(), "6.6.6.6, 203.0.113.9".to_string());
+        // Behind the merchant's own reverse proxy: the hop the proxy added (the last one).
+        assert_eq!(rate_limit_client_key(lo, &h), "203.0.113.9");
+        // cloudflared: the edge's CF-Connecting-IP wins.
+        h.insert("cf-connecting-ip".to_string(), "198.51.100.7".to_string());
+        assert_eq!(rate_limit_client_key(lo, &h), "198.51.100.7");
+        // A LAN peer cannot pick its own key by sending these headers.
+        assert_eq!(rate_limit_client_key(lan, &h), "192.168.1.50");
+        // Garbage values are ignored.
+        let mut bad = HashMap::new();
+        bad.insert("cf-connecting-ip".to_string(), "not-an-ip".to_string());
+        bad.insert("x-forwarded-for".to_string(), "<script>".to_string());
+        assert_eq!(rate_limit_client_key(lo, &bad), "127.0.0.1");
+    }
+
+    #[test]
+    fn i2_eviction_never_drops_a_paid_unsynced_order() {
+        let v = |synced: bool, status: &'static str, mode: &'static str| OrderSlotView { synced, status, payment_mode: mode };
+        // Synced orders go first (they are safe in Commerce Studio).
+        let orders = [
+            v(false, PAID_ORDER_STATUS, "live_gateway"),
+            v(false, "AWAITING_PAYMENT", "hosted_review"),
+            v(true, PAID_ORDER_STATUS, "live_gateway"),
+        ];
+        assert_eq!(choose_order_to_evict(&orders), Some(2));
+        // Then unpaid review-page orders (they can never be paid by a gateway)...
+        let orders = [
+            v(false, PAID_ORDER_STATUS, "live_gateway"),
+            v(false, "AWAITING_PAYMENT", "live_gateway"),
+            v(false, "HOLD_SANDBOX_TEST", "local_sandbox_test"),
+            v(false, "AWAITING_PAYMENT", "hosted_review"),
+        ];
+        assert_eq!(choose_order_to_evict(&orders), Some(3));
+        // ...then no-payment sandbox tests, then unpaid gateway sessions (oldest first).
+        assert_eq!(choose_order_to_evict(&orders[..3]), Some(2));
+        assert_eq!(choose_order_to_evict(&orders[..2]), Some(1));
+        // Only paid, unsynced orders left: nothing may be evicted; new checkouts are refused.
+        let paid_only = [v(false, PAID_ORDER_STATUS, "live_gateway"), v(false, PAID_ORDER_STATUS, "live_gateway")];
+        assert_eq!(choose_order_to_evict(&paid_only), None);
+    }
+
+    #[test]
+    fn n2_connection_admission_caps_each_lan_client_but_not_the_local_proxy() {
+        // A LAN client: up to the active cap plus a short queue, then refused.
+        assert_eq!(conn_admission(0, false), ConnAdmission::Admit);
+        assert_eq!(conn_admission(MAX_CONNS_PER_IP + MAX_QUEUED_CONNS_PER_IP - 1, false), ConnAdmission::Admit);
+        assert_eq!(conn_admission(MAX_CONNS_PER_IP + MAX_QUEUED_CONNS_PER_IP, false), ConnAdmission::Reject);
+        // Loopback is the tunnel / own reverse proxy carrying every public buyer: no per-IP cap.
+        assert_eq!(conn_admission(10_000, true), ConnAdmission::Admit);
+        assert_eq!(MAX_CONNS_PER_IP, 8);
+        assert!(HEADER_READ_TIMEOUT_SECS <= 5);
+    }
 }
 
 #[cfg(test)]

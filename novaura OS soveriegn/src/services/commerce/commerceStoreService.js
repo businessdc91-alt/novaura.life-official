@@ -409,6 +409,26 @@ export async function processOrderThroughGuardrails({
   return { order: savedOrder, decision: check, check, ledgerEntries };
 }
 
+/** Sandbox test orders kept per store in Commerce Studio (they carry no money; I2). */
+export const MAX_SANDBOX_TEST_ORDERS_PER_STORE = 50;
+
+/**
+ * Keep only the newest sandbox test orders of a store, so test checkouts (which anyone on the
+ * local network could send while sandbox checkout is on) can never pile up. Real orders are never
+ * touched. Returns the number of sandbox orders removed.
+ */
+export async function pruneSandboxTestOrders(storeId, keep = MAX_SANDBOX_TEST_ORDERS_PER_STORE) {
+  if (!storeId) return 0;
+  // listStoreOrders sorts newest first.
+  const sandbox = (await listStoreOrders(storeId)).filter((o) => isSandboxTestOrder(o));
+  if (sandbox.length <= keep) return 0;
+  const doomed = sandbox.slice(Math.max(0, keep));
+  for (const o of doomed) {
+    await db.commerce_orders.delete(o.id);
+  }
+  return doomed.length;
+}
+
 /**
  * Operator "Verify & Release" of a held order: re-run it through every guardrail as settled and,
  * if it passes, buy from the supplier. Sandbox test orders took no payment and are refused outright

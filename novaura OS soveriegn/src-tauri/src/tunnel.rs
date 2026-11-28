@@ -22,7 +22,10 @@ use rules::{
     validate_tunnel_launch, verify_square_signature_bytes, verify_stripe_signature_bytes,
     ChunkDecodeState, MarkPaidDecision, TunnelMode, TunnelRoute, WebhookEventAction,
     WebhookOrderRef, COMMERCE_STOREFRONT_CSP, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
-    MAX_STORED_EVENTS, MAX_STORE_HTML_BYTES, PAID_ORDER_STATUS,
+    MAX_STORED_EVENTS, MAX_STORE_HTML_BYTES, PAID_ORDER_STATUS, choose_order_to_evict,
+    conn_admission, rate_limit_client_key, ConnAdmission, OrderSlotView, RateLimiter,
+    CHECKOUT_RATE_BURST, CHECKOUT_RATE_PER_MINUTE, CONFIRM_RATE_BURST, CONFIRM_RATE_PER_MINUTE,
+    HEADER_READ_TIMEOUT_SECS, MAX_CONNS_PER_IP, MAX_PENDING_SANDBOX_ORDERS, RATE_LIMIT_MAX_CLIENTS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -41,7 +44,10 @@ const MAX_STORED_ORDERS: usize = 2000;
 /// Status of a sandbox test order (no payment taken). Mirrors `SANDBOX_HOLD_STATUS` in pricingEngine.js.
 const SANDBOX_HOLD_STATUS: &str = "HOLD_SANDBOX_TEST";
 const MAX_SEEN_WEBHOOK_EVENTS: usize = 2000;
+/// Requests being processed at once (complete heads only; more wait in a FIFO queue).
 const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
+/// Open sockets server-wide (idle ones included); past this new sockets are closed at once.
+const MAX_OPEN_HTTP_CONNS: usize = 1024;
 const MAX_CONCURRENT_GATEWAY_CALLS: usize = 16;
 const REQUEST_TOTAL_TIMEOUT_SECS: u64 = 15;
 const MAX_GATEWAY_REPLY_BYTES: usize = 4 * 1024 * 1024;
@@ -372,6 +378,9 @@ struct TunnelSupervisor {
     lifecycle_lock: tokio::sync::Mutex<()>,
     gateway_semaphore: Arc<Semaphore>,
     order_seq: AtomicU64,
+    /// I2: per-client rate limits on checkout creation and sandbox confirm.
+    checkout_limiter: Mutex<RateLimiter>,
+    confirm_limiter: Mutex<RateLimiter>,
 }
 
 fn supervisor() -> &'static TunnelSupervisor {
@@ -383,6 +392,8 @@ fn supervisor() -> &'static TunnelSupervisor {
         lifecycle_lock: tokio::sync::Mutex::new(()),
         gateway_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GATEWAY_CALLS)),
         order_seq: AtomicU64::new(1),
+        checkout_limiter: Mutex::new(RateLimiter::new(CHECKOUT_RATE_BURST, CHECKOUT_RATE_PER_MINUTE, RATE_LIMIT_MAX_CLIENTS)),
+        confirm_limiter: Mutex::new(RateLimiter::new(CONFIRM_RATE_BURST, CONFIRM_RATE_PER_MINUTE, RATE_LIMIT_MAX_CLIENTS)),
     })
 }
 
@@ -399,18 +410,65 @@ fn record_seen_webhook_event(data: &mut RuntimeData, dedup_key: String) {
     data.seen_webhook_events.push_back(dedup_key);
 }
 
-fn push_order_bounded(data: &mut RuntimeData, order: IncomingOrderRecord) {
-    if data.orders.len() >= MAX_STORED_ORDERS {
-        if let Some(idx) = data.orders.iter().position(|o| o.synced) {
-            data.orders.remove(idx);
-        } else if let Some(idx) = data.orders.iter().position(|o| o.status == "AWAITING_PAYMENT") {
-            data.orders.remove(idx);
-        } else {
-            data.orders.remove(0);
+fn eviction_candidate(data: &RuntimeData) -> Option<usize> {
+    let views: Vec<OrderSlotView<'_>> = data
+        .orders
+        .iter()
+        .map(|o| OrderSlotView {
+            synced: o.synced,
+            status: o.status.as_str(),
+            payment_mode: o.payment_mode.as_str(),
+        })
+        .collect();
+    choose_order_to_evict(&views)
+}
+
+/// Is there room for one more order (free slot, or something safe to evict)?
+fn order_queue_has_room(data: &RuntimeData) -> bool {
+    data.orders.len() < MAX_STORED_ORDERS || eviction_candidate(data).is_some()
+}
+
+/// Store a new order, evicting per `choose_order_to_evict` when full. A paid order that has not
+/// synced yet is never dropped: when only those remain, the new order is refused (`false`).
+fn push_order_bounded(data: &mut RuntimeData, order: IncomingOrderRecord) -> bool {
+    while data.orders.len() >= MAX_STORED_ORDERS {
+        match eviction_candidate(data) {
+            Some(idx) => {
+                data.orders.remove(idx);
+            }
+            None => return false,
         }
     }
     data.orders.push(order);
+    true
 }
+
+fn pending_sandbox_orders(data: &RuntimeData) -> usize {
+    data.orders
+        .iter()
+        .filter(|o| !o.synced && o.payment_mode == "local_sandbox_test" && o.status == SANDBOX_HOLD_STATUS)
+        .count()
+}
+
+/// I2: per-client rate check. `Err(retry_after_secs)` when over the limit.
+fn rate_check(limiter: &Mutex<RateLimiter>, client_key: &str) -> Result<(), u64> {
+    match limiter.lock() {
+        Ok(mut rl) => rl.check(client_key, now_ms()),
+        Err(poisoned) => poisoned.into_inner().check(client_key, now_ms()),
+    }
+}
+
+async fn write_rate_limited(stream: &mut TcpStream, retry_after_secs: u64, what: &str) {
+    let retry = retry_after_secs.to_string();
+    let body = serde_json::json!({
+        "error": format!("Too many {what} from this address. Try again in {retry_after_secs} s."),
+        "retryAfterSecs": retry_after_secs,
+    })
+    .to_string();
+    write_http_response(stream, 429, "Too Many Requests", "application/json", body.as_bytes(), &[("Retry-After", retry.as_str())]).await;
+}
+
+const QUEUE_FULL_BODY: &[u8] = b"{\"error\":\"This store is not taking new checkouts right now: paid orders are waiting to sync to Commerce Studio.\"}";
 
 fn push_event(data: &mut RuntimeData, kind: &str, method: &str, path: &str, status: u16, detail: impl Into<String>) {
     if data.events.len() >= MAX_STORED_EVENTS {
@@ -1262,22 +1320,96 @@ p{{color:#94a3b8;font-size:14px;line-height:1.6}}
     )
 }
 
-async fn handle_client_connection(
+/// Per-client connection accounting for LAN peers (N2).
+#[derive(Default)]
+struct IpSlots {
+    map: Mutex<HashMap<std::net::IpAddr, (usize, Arc<Semaphore>)>>,
+}
+
+struct IpSlotGuard {
+    slots: Arc<IpSlots>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for IpSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.slots.map.lock() {
+            if let Some(entry) = map.get_mut(&self.ip) {
+                entry.0 = entry.0.saturating_sub(1);
+                if entry.0 == 0 {
+                    map.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+/// Seconds a LAN client's extra connection may wait for one of its served slots.
+const PER_IP_QUEUE_WAIT_SECS: u64 = 10;
+
+async fn serve_admitted_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     data: Arc<RwLock<RuntimeData>>,
     gateway_sem: Arc<Semaphore>,
+    proc_sem: Arc<Semaphore>,
+    slots: Arc<IpSlots>,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TOTAL_TIMEOUT_SECS);
+    let ip = peer.ip();
+    let is_loopback = ip.is_loopback();
+    let mut _ip_permit = None;
+    let mut _ip_guard = None;
+    if !is_loopback {
+        let sem = {
+            let Ok(mut map) = slots.map.lock() else {
+                return;
+            };
+            let entry = map
+                .entry(ip)
+                .or_insert_with(|| (0, Arc::new(Semaphore::new(MAX_CONNS_PER_IP))));
+            if conn_admission(entry.0, false) == ConnAdmission::Reject {
+                None
+            } else {
+                entry.0 += 1;
+                Some(entry.1.clone())
+            }
+        };
+        let Some(sem) = sem else {
+            write_http_response(&mut stream, 503, "Service Unavailable", "application/json", b"{\"error\":\"Too many connections from this address.\"}", NO_EXTRA_HEADERS).await;
+            return;
+        };
+        _ip_guard = Some(IpSlotGuard { slots: slots.clone(), ip });
+        match tokio::time::timeout(Duration::from_secs(PER_IP_QUEUE_WAIT_SECS), sem.acquire_owned()).await {
+            Ok(Ok(permit)) => _ip_permit = Some(permit),
+            _ => {
+                write_http_response(&mut stream, 503, "Service Unavailable", "application/json", b"{\"error\":\"Too many connections from this address.\"}", NO_EXTRA_HEADERS).await;
+                return;
+            }
+        }
+    }
+    handle_client_connection(stream, peer, data, gateway_sem, proc_sem).await;
+}
+
+async fn handle_client_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    data: Arc<RwLock<RuntimeData>>,
+    gateway_sem: Arc<Semaphore>,
+    proc_sem: Arc<Semaphore>,
+) {
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(REQUEST_TOTAL_TIMEOUT_SECS);
+    let header_deadline = started + Duration::from_secs(HEADER_READ_TIMEOUT_SECS);
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
-    // 1. Read HTTP header block up to MAX_HTTP_HEADER_BYTES within total request deadline
+    // 1. Read HTTP header block up to MAX_HTTP_HEADER_BYTES within the short header deadline (N2)
     let head = loop {
         if buf.len() > MAX_HTTP_HEADER_BYTES + 1024 {
             write_http_response(&mut stream, 431, "Request Header Fields Too Large", "text/plain", b"Headers too large", &[]).await;
             return;
         }
-        match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
+        match tokio::time::timeout_at(header_deadline, stream.read(&mut tmp)).await {
             Ok(Ok(0)) => return,
             Ok(Ok(n)) => {
                 buf.extend_from_slice(&tmp[..n]);
@@ -1304,6 +1436,17 @@ async fn handle_client_connection(
             }
         }
     };
+
+    // Only complete request heads compete for a processing slot; they queue (FIFO) until the
+    // request deadline instead of being turned away.
+    let _proc_permit = match tokio::time::timeout_at(deadline, proc_sem.acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            write_http_response(&mut stream, 503, "Service Unavailable", "application/json", b"{\"error\":\"Server busy, retry shortly.\"}", NO_EXTRA_HEADERS).await;
+            return;
+        }
+    };
+    let client_key = rate_limit_client_key(peer.ip(), &head.headers);
 
     // 2. Read request body strictly (supporting both bounded Chunked TE and exact Content-Length)
     let body_bytes: Vec<u8> = if head.chunked {
@@ -1486,6 +1629,14 @@ async fn handle_client_connection(
             }
         }
         TunnelRoute::CheckoutCreate { slug } => {
+            if let Err(retry) = rate_check(&supervisor().checkout_limiter, &client_key) {
+                {
+                    let mut g = data.write().unwrap_or_else(|e| e.into_inner());
+                    push_event(&mut g, "rate_limited", "POST", &head.path, 429, format!("Checkout rate limit ({client_key})"));
+                }
+                write_rate_limited(&mut stream, retry, "checkouts").await;
+                return;
+            }
             let parsed: serde_json::Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(_) => {
@@ -1549,6 +1700,9 @@ async fn handle_client_connection(
             // Build authoritative server-side priced order strictly inside a short write-lock scope
             let build_res: Result<_, (u16, &'static str, &'static [u8])> = (|| {
                 let mut g = data.write().unwrap_or_else(|e| e.into_inner());
+                if !order_queue_has_room(&g) {
+                    return Err((503, "Service Unavailable", QUEUE_FULL_BODY));
+                }
                 let Some(store) = g.stores.get(&slug) else {
                     return Err((404, "Not Found", b"{\"error\":\"Store not found\"}" as &[u8]));
                 };
@@ -1721,9 +1875,13 @@ async fn handle_client_connection(
                     order.gateway_ref = session.gateway_ref;
                     let live_url = session.url;
                     let oid = order.id.clone();
-                    {
+                    let stored = {
                         let mut g = data.write().unwrap_or_else(|e| e.into_inner());
-                        push_order_bounded(&mut g, order);
+                        push_order_bounded(&mut g, order)
+                    };
+                    if !stored {
+                        write_http_response(&mut stream, 503, "Service Unavailable", "application/json", QUEUE_FULL_BODY, NO_EXTRA_HEADERS).await;
+                        return;
                     }
                     let resp = serde_json::json!({
                         "ok": true,
@@ -1737,9 +1895,13 @@ async fn handle_client_connection(
                 Ok(None) => {
                     let oid = order.id.clone();
                     let review_url = format!("/checkout/review?order={oid}&token={token}");
-                    {
+                    let stored = {
                         let mut g = data.write().unwrap_or_else(|e| e.into_inner());
-                        push_order_bounded(&mut g, order);
+                        push_order_bounded(&mut g, order)
+                    };
+                    if !stored {
+                        write_http_response(&mut stream, 503, "Service Unavailable", "application/json", QUEUE_FULL_BODY, NO_EXTRA_HEADERS).await;
+                        return;
                     }
                     let resp = serde_json::json!({
                         "ok": true,
@@ -1779,6 +1941,10 @@ async fn handle_client_connection(
             }
         }
         TunnelRoute::CheckoutConfirmLocal { slug } => {
+            if let Err(retry) = rate_check(&supervisor().confirm_limiter, &client_key) {
+                write_rate_limited(&mut stream, retry, "sandbox confirmations").await;
+                return;
+            }
             let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
             let order_id = parsed.get("orderId").and_then(|v| v.as_str()).unwrap_or("");
             let token = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("");
@@ -1798,6 +1964,9 @@ async fn handle_client_connection(
                     // Single-use monotonic transition: ONLY allowed from AWAITING_PAYMENT
                     if g.orders[ord_idx].status != "AWAITING_PAYMENT" {
                         Err((409u16, "Conflict", "Order has already been confirmed or paid; confirmation token is single-use."))
+                    } else if pending_sandbox_orders(&g) >= MAX_PENDING_SANDBOX_ORDERS {
+                        // I2: a small separate bound — test orders carry no money and must not pile up.
+                        Err((429u16, "Too Many Requests", "Too many sandbox test orders are waiting to sync. Open Commerce Studio to sync them first."))
                     } else {
                         {
                             let ord = &mut g.orders[ord_idx];
@@ -2252,37 +2421,41 @@ pub async fn commerce_tunnel_start(req: TunnelStartRequest) -> Result<TunnelStat
         slug
     };
 
-    // Spawn async Tokio HTTP accept loop with Semaphore(64) Slowloris defense & clean oneshot shutdown
+    // Accept loop (N2). Connections are admitted in two stages so one client cannot lock buyers out:
+    // - every open socket holds a slot of a large server-wide bound (MAX_OPEN_HTTP_CONNS);
+    // - a LAN client gets at most MAX_CONNS_PER_IP served connections, more wait in a short
+    //   per-client queue, beyond that it is refused (loopback = cloudflared / own proxy, uncapped);
+    // - headers must arrive within HEADER_READ_TIMEOUT_SECS, and only a request whose headers are
+    //   complete waits (FIFO) for one of MAX_CONCURRENT_HTTP_CONNS processing slots.
+    // Idle half-open sockets therefore never stop a complete buyer request from being served.
     let (tx, mut rx) = oneshot::channel::<()>();
     if let Ok(mut guard) = sup.server_shutdown.lock() {
         *guard = Some(tx);
     }
     let data_arc = sup.data.clone();
     let gw_sem = sup.gateway_semaphore.clone();
-    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    let open_sem = Arc::new(Semaphore::new(MAX_OPEN_HTTP_CONNS));
+    let proc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+    let ip_slots = Arc::new(IpSlots::default());
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((mut stream, _addr)) => {
-                            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-                                write_http_response(
-                                    &mut stream,
-                                    503,
-                                    "Service Unavailable",
-                                    "application/json",
-                                    b"{\"error\":\"Too many concurrent connections.\"}",
-                                    &[],
-                                ).await;
+                        Ok((stream, addr)) => {
+                            // Server-wide socket bound: past it, close at once (never block the loop).
+                            let Ok(open_permit) = open_sem.clone().try_acquire_owned() else {
+                                drop(stream);
                                 continue;
                             };
                             let d = data_arc.clone();
                             let gw = gw_sem.clone();
+                            let proc = proc_sem.clone();
+                            let slots = ip_slots.clone();
                             tokio::spawn(async move {
-                                let _conn_permit = permit;
-                                handle_client_connection(stream, d, gw).await;
+                                let _open_permit = open_permit;
+                                serve_admitted_connection(stream, addr, d, gw, proc, slots).await;
                             });
                         }
                         Err(_) => break,

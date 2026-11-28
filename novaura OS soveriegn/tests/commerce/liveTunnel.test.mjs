@@ -1120,3 +1120,113 @@ test('18. I1: the Go Live defaults publish with sandbox OFF, so a buyer cannot c
     await pub.stop();
   }
 });
+
+test('19. I2: companion rate-limits checkout creation per client with 429 + Retry-After', async () => {
+  const ctx = await startCompanionStore({ name: 'Rate Limit Store' });
+  try {
+    const statuses = [];
+    let retryAfter = null;
+    for (let i = 0; i < 14; i++) {
+      const { res } = await createCheckout(ctx.url, ctx.store.slug, ctx.prod.id);
+      statuses.push(res.status);
+      if (res.status === 429) retryAfter = res.headers.get('retry-after');
+    }
+    assert.deepEqual(statuses.slice(0, 10), Array(10).fill(200), 'a burst of 10 is allowed');
+    assert.ok(statuses.slice(10).every((s) => s === 429), `then 429s, got ${statuses}`);
+    assert.ok(Number(retryAfter) >= 1, 'Retry-After is sent');
+    const pulse = await getCommerceTunnelStatus({ companionUrl: ctx.url, adminToken: ctx.adminToken });
+    assert.equal(pulse.telemetry.checkoutsStarted, 10);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('20. I2: held sandbox orders have a small separate bound; eviction never drops a paid, unsynced order', async () => {
+  const secret = 'whsec_fix_wave_queue';
+  const srv = createLiveCommerceServer({
+    host: '127.0.0.1', port: 0, maxStoredOrders: 4, maxPendingSandboxOrders: 2, checkoutRateBurst: 1000, confirmRateBurst: 1000,
+  });
+  const { url, adminToken } = await srv.start();
+  const sync = (allowLocalTestCheckout) => fetch(`${url}/api/admin/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Admin-Sync-Token': adminToken },
+    body: JSON.stringify({
+      slug: 'queue-store', storeId: 'st_q', name: 'Queue Store', html: '<p>q</p>', allowLocalTestCheckout,
+      products: [{ id: 'p1', title: 'Cedar Box', retailCents: 2000 }], webhookSecrets: { stripeWebhookSecret: secret },
+    }),
+  });
+  const pulse = () => fetch(`${url}/api/admin/pulse`, { headers: { 'X-Admin-Sync-Token': adminToken } }).then((r) => r.json());
+  try {
+    await sync(true);
+    // Sandbox bound: only 2 unsynced sandbox orders may wait.
+    const sandboxResults = [];
+    for (let i = 0; i < 3; i++) {
+      const { body } = await createCheckout(url, 'queue-store', 'p1');
+      const token = new URL(body.checkoutUrl, url).searchParams.get('token');
+      const r = await fetch(`${url}/api/stores/queue-store/confirm-local`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ orderId: body.orderId, token }),
+      });
+      sandboxResults.push(r.status);
+    }
+    assert.deepEqual(sandboxResults, [200, 200, 429]);
+
+    // Fill the queue with PAID unsynced orders: sandbox tests and unpaid orders are evicted first.
+    await sync(false);
+    const pay = async (orderId, i) => {
+      const raw = JSON.stringify({ id: `evt_q_${i}`, type: 'checkout.session.completed', data: { object: { client_reference_id: orderId, payment_status: 'paid', amount_total: 2000 } } });
+      return fetch(`${url}/api/webhooks/stripe`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(secret, raw) }, body: raw }).then((r) => r.json());
+    };
+    const paidIds = [];
+    for (let i = 0; i < 4; i++) {
+      const { res, body } = await createCheckout(url, 'queue-store', 'p1');
+      assert.equal(res.status, 200, `checkout ${i} while evictable orders remain`);
+      assert.equal((await pay(body.orderId, i)).matched, true);
+      paidIds.push(body.orderId);
+    }
+    let p = await pulse();
+    assert.deepEqual(p.pendingOrders.map((o) => o.id).sort(), [...paidIds].sort(), 'only the 4 paid orders remain');
+
+    // Only paid, unsynced orders left: refuse the new checkout rather than drop money.
+    const refused = await createCheckout(url, 'queue-store', 'p1');
+    assert.equal(refused.res.status, 503);
+    p = await pulse();
+    assert.equal(p.pendingOrders.length, 4, 'no paid order was dropped');
+
+    // After Commerce Studio syncs them, checkouts work again.
+    await fetch(`${url}/api/admin/ack`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Sync-Token': adminToken }, body: JSON.stringify({ orderIds: paidIds }),
+    });
+    assert.equal((await createCheckout(url, 'queue-store', 'p1')).res.status, 200);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('21. I2: sandbox test orders in Commerce Studio are capped per store and never touch real orders', async () => {
+  const restoreDb = patchCommerceDb();
+  try {
+    const store = await saveStore(createBlankStore({ name: 'Sandbox Cap Store' }));
+    const base = {
+      storeId: store.id, storeSlug: store.slug, rail: 'stripe', subtotalCents: 2000, shippingCollectedCents: 0,
+      supplierCostCents: 500, supplierShippingCents: 0, shipping: TEST_SHIPPING,
+      items: [{ id: 'p1', sku: 'C-1', title: 'Cedar Box', quantity: 1, unitRetailCents: 2000, supplier: 'unlinked' }],
+    };
+    const real = {
+      ...base, id: 'ord_live_real_keep', externalPaymentId: 'evt_keep', paymentMode: 'live_gateway',
+      status: 'PAID_WEBHOOK_VERIFIED', settlementStatus: 'settled', confirmedVia: 'stripe_hmac_verified', createdAtMs: 1,
+    };
+    const sandbox = Array.from({ length: 60 }, (_, i) => ({
+      ...base, id: `ord_live_sbx_${String(i).padStart(3, '0')}`, externalPaymentId: `sandbox_${i}`,
+      paymentMode: 'local_sandbox_test', status: 'HOLD_SANDBOX_TEST', settlementStatus: 'pending',
+      confirmedVia: 'local_sandbox_hmac', createdAtMs: 1000 + i,
+    }));
+    await syncIncomingTunnelOrders({ store, pendingOrders: [real, ...sandbox] });
+    const orders = await listStoreOrders(store.id);
+    const sbx = orders.filter((o) => o.paymentMode === 'local_sandbox_test');
+    assert.equal(sbx.length, 50, 'only the newest 50 sandbox test orders are kept');
+    assert.ok(!sbx.some((o) => o.id === 'ord_live_sbx_000'), 'oldest sandbox orders are pruned');
+    assert.ok(orders.some((o) => o.id === 'ord_live_real_keep' && o.status === 'PAID_READY_TO_FULFILL'), 'real order untouched');
+  } finally {
+    restoreDb();
+  }
+});
