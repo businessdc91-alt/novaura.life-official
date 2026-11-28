@@ -892,3 +892,48 @@ test('13. N1/M2: a 71-hour-old signed Square retry marks the order paid; Square\
     await ctx.stop();
   }
 });
+
+test('14. I4: public routes send no CORS grants; cross-site JSON POSTs are refused; only same-origin JSON checkouts are accepted', async () => {
+  const ctx = await startCompanionStore({ name: 'Cors Guard Store', allowLocalTestCheckout: true });
+  try {
+    const evil = 'https://evil.example';
+    const health = await fetch(`${ctx.url}/health`, { headers: { Origin: evil } });
+    assert.equal(health.headers.get('access-control-allow-origin'), null, '/health must not grant CORS');
+
+    const pre = await fetch(`${ctx.url}/api/stores/${ctx.store.slug}/checkout`, {
+      method: 'OPTIONS',
+      headers: { Origin: evil, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' },
+    });
+    assert.equal(pre.headers.get('access-control-allow-origin'), null, 'preflight must not allow the origin');
+    assert.equal(pre.headers.get('access-control-allow-headers'), null, 'preflight must not allow headers');
+    assert.equal(pre.headers.get('access-control-allow-methods'), null, 'preflight must not allow methods');
+
+    const cross = await createCheckout(ctx.url, ctx.store.slug, ctx.prod.id, { headers: { Origin: evil } });
+    assert.equal(cross.res.status, 403, 'cross-site checkout must be refused');
+    assert.equal(cross.res.headers.get('access-control-allow-origin'), null);
+
+    // A no-preflight "simple" request (text/plain) is refused before any order exists.
+    const simple = await fetch(`${ctx.url}/api/stores/${ctx.store.slug}/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify({ rail: 'square', shipping: TEST_SHIPPING, items: [{ id: ctx.prod.id }] }),
+    });
+    assert.equal(simple.status, 415);
+
+    // Same-origin page (the storefront itself) still checks out and confirms.
+    const own = await createCheckout(ctx.url, ctx.store.slug, ctx.prod.id, { headers: { Origin: ctx.url } });
+    assert.equal(own.res.status, 200);
+    const token = new URL(own.body.checkoutUrl, ctx.url).searchParams.get('token');
+    const crossConfirm = await fetch(`${ctx.url}/api/stores/${ctx.store.slug}/confirm-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: evil },
+      body: JSON.stringify({ orderId: own.body.orderId, token }),
+    });
+    assert.equal(crossConfirm.status, 403, 'cross-site sandbox confirm must be refused');
+    const pulse = await getCommerceTunnelStatus({ companionUrl: ctx.url, adminToken: ctx.adminToken });
+    assert.equal(pulse.telemetry.checkoutsStarted, 1, 'only the same-origin checkout created an order');
+    assert.equal(pulse.pendingOrders.length, 0, 'nothing was confirmed cross-site');
+  } finally {
+    await ctx.stop();
+  }
+});

@@ -47,6 +47,54 @@ function isLoopbackOrigin(origin) {
   return typeof origin === 'string' && LOOPBACK_ORIGIN_RE.test(origin.trim());
 }
 
+// Same rules as tunnel_rules.rs `is_json_content_type` / `is_allowed_request_origin`.
+export function isJsonContentType(raw) {
+  if (typeof raw !== 'string') return false;
+  return raw.split(';')[0].trim().toLowerCase() === 'application/json';
+}
+
+function originAuthority(raw) {
+  const lower = String(raw || '').toLowerCase();
+  let rest;
+  let defaultPort;
+  if (lower.startsWith('https://')) {
+    rest = lower.slice(8);
+    defaultPort = '443';
+  } else if (lower.startsWith('http://')) {
+    rest = lower.slice(7);
+    defaultPort = '80';
+  } else {
+    return null;
+  }
+  if (!rest || /[/@\s\\?#"'<>]/.test(rest) || /[\u0000-\u001f]/.test(rest)) return null;
+  const m = rest.match(/^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::(\d{1,5}))?$/);
+  if (!m) return null;
+  const [, hostPart, port] = m;
+  if (!hostPart.startsWith('[') && (hostPart.startsWith('.') || hostPart.endsWith('.') || hostPart.startsWith('-') || hostPart.endsWith('-') || hostPart.includes('..'))) {
+    return null;
+  }
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) return null;
+  return port === undefined || port === defaultPort ? hostPart : `${hostPart}:${Number(port)}`;
+}
+
+function hostAuthority(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return originAuthority(`http://${raw.trim()}`);
+}
+
+export function isAllowedRequestOrigin(origin, hostHeader, ownOrigins = []) {
+  if (origin === undefined || origin === null) return true;
+  const originAuth = originAuthority(origin);
+  if (!originAuth) return false;
+  if (ownOrigins.map(originAuthority).some((own) => own && own === originAuth)) return true;
+  const hostAuth = hostAuthority(hostHeader);
+  if (!hostAuth || hostAuth !== originAuth) return false;
+  // Only an IP-literal Host may vouch for itself: a hostname equal to the Origin is what a
+  // DNS-rebinding page produces.
+  const hostOnly = hostAuth.startsWith('[') ? hostAuth : hostAuth.replace(/:\d+$/, '');
+  return hostOnly.startsWith('[') || /^\d{1,3}(\.\d{1,3}){3}$/.test(hostOnly);
+}
+
 function detectLanIp() {
   const nets = os.networkInterfaces();
   for (const list of Object.values(nets)) {
@@ -373,21 +421,42 @@ export function createLiveCommerceServer({
     return safeTimingEqual(Buffer.from(hdr, 'utf8'), Buffer.from(resolvedAdminToken, 'utf8'));
   };
 
+  // CORS is granted ONLY on /api/admin/* and only to loopback origins (Commerce Studio running in a
+  // local browser tab). Public routes grant nothing (I4, mirrors tunnel.rs): the storefront calls
+  // relative /api/... on its own origin and webhooks are server-to-server.
   const resolveCorsHeaders = (req, isAdminRoute) => {
+    if (!isAdminRoute) return {};
     const reqOrigin = req.headers.origin ? String(req.headers.origin).trim() : '';
-    const base = {
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS, HEAD',
-      'Access-Control-Allow-Headers':
-        'Content-Type, X-Admin-Sync-Token, Stripe-Signature, X-Square-HmacSha256-Signature, X-Novaura-Paypal-Token',
-    };
-    if (isAdminRoute) {
-      if (isLoopbackOrigin(reqOrigin)) {
-        return { ...base, 'Access-Control-Allow-Origin': reqOrigin, Vary: 'Origin' };
-      }
-      // Never reflect non-loopback origins on /api/admin/*
-      return { ...base, Vary: 'Origin' };
+    if (isLoopbackOrigin(reqOrigin)) {
+      return {
+        'Access-Control-Allow-Origin': reqOrigin,
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Sync-Token',
+        Vary: 'Origin',
+      };
     }
-    return { ...base, 'Access-Control-Allow-Origin': '*' };
+    // Never reflect non-loopback origins on /api/admin/*
+    return { Vary: 'Origin' };
+  };
+
+  const ownOrigins = () => {
+    const list = [`http://127.0.0.1:${boundPort}`, `http://localhost:${boundPort}`, `http://[::1]:${boundPort}`];
+    if (host === '0.0.0.0' && lanIp) list.push(`http://${lanIp}:${boundPort}`);
+    const pub = String(publicUrl || '').replace(/\/+$/, '');
+    if (pub) list.push(pub);
+    return list;
+  };
+
+  // Browser POSTs (checkout, sandbox confirm) must be JSON (forces a preflight cross-site, which
+  // allows nothing) and come from this server's own origin.
+  const assertSameOriginJsonPost = (req) => {
+    if (!isJsonContentType(req.headers['content-type'])) {
+      throw new HttpError(415, 'Send the request body as application/json.');
+    }
+    if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host, ownOrigins())) {
+      pushEvent('cross_origin_refused', req.method, String(req.url || ''), 403, 'Cross-site request refused');
+      throw new HttpError(403, 'Cross-site requests are not accepted.');
+    }
   };
 
   const sendJson = (res, status, data, corsHeaders = {}, headOnly = false) => {
@@ -621,6 +690,7 @@ export function createLiveCommerceServer({
       // Checkout Creation (authoritative server-side pricing)
       const mCheckout = pathname.match(/^\/api\/stores\/([a-z0-9-]+)\/checkout$/);
       if (method === 'POST' && mCheckout) {
+        assertSameOriginJsonPost(req);
         const store = state.stores.get(mCheckout[1]);
         if (!store) return sendJson(res, 404, { error: 'Store not found' }, corsHeaders);
         const body = parseJsonBody(await readRawBodyBuffer(req, MAX_PUBLIC_BODY_BYTES));
@@ -725,6 +795,7 @@ export function createLiveCommerceServer({
       // Single-use monotonic Local Sandbox Review Confirmation
       const mConfirm = pathname.match(/^\/api\/stores\/([a-z0-9-]+)\/confirm-local$/);
       if (method === 'POST' && mConfirm) {
+        assertSameOriginJsonPost(req);
         const store = state.stores.get(mConfirm[1]);
         if (!store?.allowLocalTestCheckout) {
           return sendJson(res, 403, { error: 'Local sandbox test confirmation is disabled.' }, corsHeaders);

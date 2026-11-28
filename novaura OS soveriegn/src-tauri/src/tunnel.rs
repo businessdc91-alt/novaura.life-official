@@ -15,7 +15,8 @@ use crate::cloud;
 use rules::{
     allowed_payment_gateway_url, classify_tunnel_route, classify_webhook_event, constant_time_eq,
     decide_mark_paid, decode_chunked_body, escape_html_text, extract_quick_tunnel_url,
-    find_webhook_order, hex_encode, hmac_sha256, is_safe_header_secret, parse_http_head,
+    find_webhook_order, hex_encode, hmac_sha256, is_allowed_request_origin, is_json_content_type,
+    is_safe_header_secret, parse_http_head,
     validate_custom_public_url, validate_host_header, validate_port, validate_store_slug,
     validate_tunnel_launch, verify_square_signature_bytes, verify_stripe_signature_bytes,
     ChunkDecodeState, MarkPaidDecision, TunnelMode, TunnelRoute, WebhookEventAction,
@@ -842,6 +843,26 @@ async fn write_http_response(
     write_http_response_opts(stream, status, reason, content_type, body, extra_headers, false).await;
 }
 
+const NO_EXTRA_HEADERS: &[(&str, &str)] = &[];
+
+/// Origins this server is reachable at: its public origin (own server / tunnel URL), the
+/// loopback names, and the LAN URL when LAN is on. Browser POSTs must come from one of these.
+fn own_origins(g: &RuntimeData) -> Vec<String> {
+    let mut out = Vec::with_capacity(5);
+    if !g.public_url.is_empty() {
+        out.push(g.public_url.clone());
+    }
+    if g.port > 0 {
+        out.push(format!("http://127.0.0.1:{}", g.port));
+        out.push(format!("http://localhost:{}", g.port));
+        out.push(format!("http://[::1]:{}", g.port));
+        if g.bind_host == "0.0.0.0" && !g.lan_ip.is_empty() {
+            out.push(format!("http://{}:{}", g.lan_ip, g.port));
+        }
+    }
+    out
+}
+
 fn order_hmac_token(secret: &[u8; 32], order_id: &str) -> String {
     let mac = hmac_sha256(secret, format!("novaura:order:{order_id}").as_bytes());
     hex_encode(&mac[..16])
@@ -1343,15 +1364,37 @@ async fn handle_client_connection(
     };
     let route = classify_tunnel_route(&head.method, &head.path, &head.query, default_slug.as_deref());
 
-    let cors_headers = [
-        ("Access-Control-Allow-Origin", "*"),
-        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD"),
-        ("Access-Control-Allow-Headers", "Content-Type, Stripe-Signature, X-Square-HmacSha256-Signature, X-Novaura-Paypal-Token"),
-    ];
+    // No CORS grants anywhere (I4). The storefront and review page call relative /api/... on
+    // their own origin and webhooks are server-to-server, so nothing needs Access-Control-Allow-*.
+    // Browser POSTs must also be JSON (forces a preflight cross-site, which allows nothing) and
+    // come from one of this server's own origins.
+    if matches!(route, TunnelRoute::CheckoutCreate { .. } | TunnelRoute::CheckoutConfirmLocal { .. }) {
+        if !is_json_content_type(head.headers.get("content-type").map(String::as_str)) {
+            write_http_response(&mut stream, 415, "Unsupported Media Type", "application/json", b"{\"error\":\"Send the request body as application/json.\"}", NO_EXTRA_HEADERS).await;
+            return;
+        }
+        let origin_ok = {
+            let g = data.read().unwrap_or_else(|e| e.into_inner());
+            is_allowed_request_origin(
+                head.headers.get("origin").map(String::as_str),
+                head.headers.get("host").map(String::as_str),
+                &own_origins(&g),
+            )
+        };
+        if !origin_ok {
+            {
+                let mut g = data.write().unwrap_or_else(|e| e.into_inner());
+                push_event(&mut g, "cross_origin_refused", &head.method, &head.path, 403, "Cross-site request refused");
+            }
+            write_http_response(&mut stream, 403, "Forbidden", "application/json", b"{\"error\":\"Cross-site requests are not accepted.\"}", NO_EXTRA_HEADERS).await;
+            return;
+        }
+    }
 
     match route {
         TunnelRoute::OptionsPreflight => {
-            write_http_response(&mut stream, 204, "No Content", "text/plain", b"", &cors_headers).await;
+            // Answer preflights without allowing any origin, method or header.
+            write_http_response(&mut stream, 204, "No Content", "text/plain", b"", NO_EXTRA_HEADERS).await;
         }
         TunnelRoute::Health => {
             let payload = {
@@ -1366,7 +1409,7 @@ async fn handle_client_connection(
                 })
                 .to_string()
             };
-            write_http_response_opts(&mut stream, 200, "OK", "application/json; charset=utf-8", payload.as_bytes(), &cors_headers, is_head).await;
+            write_http_response_opts(&mut stream, 200, "OK", "application/json; charset=utf-8", payload.as_bytes(), NO_EXTRA_HEADERS, is_head).await;
         }
         TunnelRoute::StorefrontHtml { slug } => {
             let html_opt = {
@@ -1426,16 +1469,16 @@ async fn handle_client_connection(
                 }
             };
             if let Some(json_body) = resp_opt {
-                write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", json_body.as_bytes(), &cors_headers).await;
+                write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", json_body.as_bytes(), NO_EXTRA_HEADERS).await;
             } else {
-                write_http_response(&mut stream, 404, "Not Found", "application/json", b"{\"error\":\"Store not found\"}", &cors_headers).await;
+                write_http_response(&mut stream, 404, "Not Found", "application/json", b"{\"error\":\"Store not found\"}", NO_EXTRA_HEADERS).await;
             }
         }
         TunnelRoute::CheckoutCreate { slug } => {
             let parsed: serde_json::Value = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
                 Err(_) => {
-                    write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Invalid checkout JSON payload.\"}", &cors_headers).await;
+                    write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Invalid checkout JSON payload.\"}", NO_EXTRA_HEADERS).await;
                     return;
                 }
             };
@@ -1445,7 +1488,7 @@ async fn handle_client_connection(
                 .unwrap_or("square")
                 .to_ascii_lowercase();
             if !matches!(rail.as_str(), "square" | "stripe" | "paypal") {
-                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Unsupported payment rail.\"}", &cors_headers).await;
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Unsupported payment rail.\"}", NO_EXTRA_HEADERS).await;
                 return;
             }
             let mut shipping: ShippingAddress = parsed
@@ -1475,11 +1518,11 @@ async fn handle_client_connection(
                 || shipping.city.is_empty()
                 || shipping.postal_code.is_empty()
             {
-                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Complete shipping address (name, street, city, postal code) is required.\"}", &cors_headers).await;
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Complete shipping address (name, street, city, postal code) is required.\"}", NO_EXTRA_HEADERS).await;
                 return;
             }
             if shipping.country.len() != 2 || !shipping.country.chars().all(|c| c.is_ascii_uppercase()) {
-                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Shipping country must be a valid 2-letter ISO code (e.g. US).\"}", &cors_headers).await;
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Shipping country must be a valid 2-letter ISO code (e.g. US).\"}", NO_EXTRA_HEADERS).await;
                 return;
             }
             let req_items = parsed
@@ -1488,7 +1531,7 @@ async fn handle_client_connection(
                 .cloned()
                 .unwrap_or_default();
             if req_items.is_empty() || req_items.len() > 50 {
-                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Checkout requires 1..50 cart items.\"}", &cors_headers).await;
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Checkout requires 1..50 cart items.\"}", NO_EXTRA_HEADERS).await;
                 return;
             }
 
@@ -1636,7 +1679,7 @@ async fn handle_client_connection(
             let (mut order, token, store_slug, gateway_creds, origin) = match build_res {
                 Ok(v) => v,
                 Err((code, reason, body)) => {
-                    write_http_response(&mut stream, code, reason, "application/json", body, &cors_headers).await;
+                    write_http_response(&mut stream, code, reason, "application/json", body, NO_EXTRA_HEADERS).await;
                     return;
                 }
             };
@@ -1648,7 +1691,7 @@ async fn handle_client_connection(
 
             let gateway_attempt = if has_gateway_creds {
                 let Ok(_gw_permit) = gateway_sem.try_acquire_owned() else {
-                    write_http_response(&mut stream, 503, "Service Unavailable", "application/json", b"{\"error\":\"Payment gateway concurrency limit reached. Retry shortly.\"}", &cors_headers).await;
+                    write_http_response(&mut stream, 503, "Service Unavailable", "application/json", b"{\"error\":\"Payment gateway concurrency limit reached. Retry shortly.\"}", NO_EXTRA_HEADERS).await;
                     return;
                 };
                 let order_for_gw = order.clone();
@@ -1678,7 +1721,7 @@ async fn handle_client_connection(
                         "checkoutUrl": live_url,
                     })
                     .to_string();
-                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
                 Ok(None) => {
                     let oid = order.id.clone();
@@ -1694,11 +1737,11 @@ async fn handle_client_connection(
                         "checkoutUrl": review_url,
                     })
                     .to_string();
-                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
                 Err(msg) => {
                     let resp = serde_json::json!({ "error": msg }).to_string();
-                    write_http_response(&mut stream, 502, "Bad Gateway", "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, 502, "Bad Gateway", "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
             }
         }
@@ -1760,11 +1803,11 @@ async fn handle_client_connection(
             match result {
                 Ok(oid) => {
                     let resp = serde_json::json!({ "ok": true, "orderId": oid, "status": "HOLD_AWAITING_SETTLEMENT" }).to_string();
-                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
                 Err((code, reason, msg)) => {
                     let resp = serde_json::json!({ "error": msg }).to_string();
-                    write_http_response(&mut stream, code, reason, "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, code, reason, "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
             }
         }
@@ -1961,11 +2004,11 @@ async fn handle_client_connection(
             match webhook_outcome {
                 Ok(resp_val) => {
                     let resp = resp_val.to_string();
-                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
                 Err((code, reason_str, reason)) => {
                     let resp = serde_json::json!({ "error": reason }).to_string();
-                    write_http_response(&mut stream, code, reason_str, "application/json; charset=utf-8", resp.as_bytes(), &cors_headers).await;
+                    write_http_response(&mut stream, code, reason_str, "application/json; charset=utf-8", resp.as_bytes(), NO_EXTRA_HEADERS).await;
                 }
             }
         }

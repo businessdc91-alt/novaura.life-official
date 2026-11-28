@@ -332,6 +332,74 @@ pub fn validate_host_header(raw: &str) -> Option<String> {
     }
 }
 
+/// Browser-facing POST routes (checkout, sandbox confirm) accept only JSON bodies. JSON is not a
+/// CORS-safelisted content type, so a cross-site page cannot send it without a preflight, and the
+/// server answers preflights without allowing anything (no `Access-Control-Allow-*` headers).
+/// This also refuses the no-preflight "simple" requests (`text/plain`, form posts).
+pub fn is_json_content_type(raw: Option<&str>) -> bool {
+    let Some(value) = raw else {
+        return false;
+    };
+    value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")
+}
+
+/// `scheme://authority` of a browser Origin (or one of our own origins), as a lowercase authority
+/// with default ports dropped. `None` for anything that is not a bare http(s) origin.
+fn origin_authority(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let (rest, default_port) = if let Some(r) = lower.strip_prefix("https://") {
+        (r, 443u16)
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        (r, 80u16)
+    } else {
+        return None;
+    };
+    if rest.is_empty() || rest.contains(['/', '@', ' ', '\t']) {
+        return None;
+    }
+    let authority = validate_host_header(rest)?;
+    let default_suffix = format!(":{default_port}");
+    Some(match authority.strip_suffix(&default_suffix) {
+        Some(bare) if !bare.ends_with(':') => bare.to_string(),
+        _ => authority,
+    })
+}
+
+fn authority_is_ip_literal(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        return true;
+    }
+    let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
+    host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// Same-origin gate for browser POSTs (checkout, sandbox confirm).
+/// - No `Origin` header (curl, server-to-server): allowed — browsers always send Origin on POST.
+/// - An Origin equal to one of this server's own origins (public origin, loopback names, LAN URL),
+///   whatever Host a reverse proxy forwards: allowed.
+/// - Otherwise allowed only when the Origin equals the request's Host AND that Host is an IP
+///   literal (a second LAN interface). A hostname Host equal to the Origin is NOT enough: that is
+///   exactly what a DNS-rebinding page produces.
+pub fn is_allowed_request_origin(origin: Option<&str>, host: Option<&str>, own_origins: &[String]) -> bool {
+    let Some(raw) = origin else {
+        return true;
+    };
+    let Some(origin_auth) = origin_authority(raw) else {
+        return false;
+    };
+    if own_origins
+        .iter()
+        .filter_map(|o| origin_authority(o))
+        .any(|own| own == origin_auth)
+    {
+        return true;
+    }
+    match host.and_then(validate_host_header) {
+        Some(host_auth) => host_auth == origin_auth && authority_is_ip_literal(&host_auth),
+        None => false,
+    }
+}
+
 /// Reject CRLF / NUL control characters in outbound gateway headers and stored secrets.
 pub fn is_safe_header_secret(val: &str) -> bool {
     !val.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))

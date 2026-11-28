@@ -337,6 +337,48 @@ mod tunnel_fix_wave_tests {
                 if matched_order_id == "ord_live_1_1" && gateway_ref == "cs_test_abc"
         ));
     }
+
+    #[test]
+    fn i4_browser_posts_must_be_json_and_same_origin() {
+        // JSON is not a CORS-safelisted type: a cross-site page cannot send it without a preflight.
+        for ok in ["application/json", "application/json; charset=utf-8", "Application/JSON"] {
+            assert!(is_json_content_type(Some(ok)), "{ok}");
+        }
+        for bad in [None, Some(""), Some("text/plain"), Some("text/plain;charset=UTF-8"),
+                    Some("application/x-www-form-urlencoded"), Some("multipart/form-data; boundary=x"),
+                    Some("application/jsonp"), Some("application/json-seq")] {
+            assert!(!is_json_content_type(bad), "{bad:?}");
+        }
+
+        // The server's own origins: public origin (own server / tunnel), loopback names, LAN URL.
+        let own = vec![
+            "https://shop.my-own-vps.example".to_string(),
+            "https://crimson-nebula-9.trycloudflare.com".to_string(),
+            "http://127.0.0.1:8787".to_string(),
+            "http://localhost:8787".to_string(),
+        ];
+        // No Origin (curl, server-to-server) passes; browsers always send Origin on POST.
+        assert!(is_allowed_request_origin(None, Some("127.0.0.1:8787"), &own));
+        // Our own origins, whatever Host a reverse proxy forwards.
+        assert!(is_allowed_request_origin(Some("http://127.0.0.1:8787"), Some("127.0.0.1:8787"), &own));
+        assert!(is_allowed_request_origin(Some("HTTP://LOCALHOST:8787"), Some("localhost:8787"), &own));
+        assert!(is_allowed_request_origin(Some("https://crimson-nebula-9.trycloudflare.com"), Some("crimson-nebula-9.trycloudflare.com"), &own));
+        assert!(is_allowed_request_origin(Some("https://shop.my-own-vps.example"), Some("127.0.0.1:8787"), &own));
+        assert!(is_allowed_request_origin(Some("https://shop.my-own-vps.example:443"), Some("127.0.0.1:8787"), &own));
+        // Same origin by IP literal (a second LAN interface): an IP Host can't be DNS-rebound.
+        assert!(is_allowed_request_origin(Some("http://192.168.1.40:8787"), Some("192.168.1.40:8787"), &own));
+        // DNS rebinding: a hostname Host that equals the page's Origin is NOT enough.
+        assert!(!is_allowed_request_origin(Some("http://evil.example:8787"), Some("evil.example:8787"), &own));
+        // Cross-site pages are refused.
+        for evil in ["https://evil.example", "null", "http://127.0.0.1:5194", "http://localhost:8788",
+                     "https://shop.my-own-vps.example.evil.example", "https://evil.example/path",
+                     "javascript:alert(1)", "http://127.0.0.1:8787 ", "ftp://127.0.0.1:8787",
+                     "http://user@127.0.0.1:8787"] {
+            assert!(!is_allowed_request_origin(Some(evil), Some("127.0.0.1:8787"), &own), "{evil}");
+        }
+        // A hostile Host header can't make a hostile Origin look same-origin through injection.
+        assert!(!is_allowed_request_origin(Some("http://1.2.3.4"), Some("1.2.3.4\r\nX: 1"), &own));
+    }
 }
 
 #[cfg(test)]
