@@ -1,5 +1,5 @@
-// ArrangerPanel.jsx — Horizontal Multi-Track DAW Arranger & AI 4-Stem Splitter
-// for Novaura Sovereign Music Studio.
+// ArrangerPanel.jsx — Horizontal Multi-Track DAW Arranger & 4-Stem Splitter — Spectral DSP offline,
+// ComfyUI neural when available — for Novaura Sovereign Music Studio.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
