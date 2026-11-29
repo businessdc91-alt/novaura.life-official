@@ -12,6 +12,7 @@ use lol_html::html_content::{ContentType, Element, TextChunk, TextType};
 use lol_html::{doc_comments, doc_text, element, end, text, AsciiCompatibleEncoding, HandlerResult, HtmlRewriter, Settings};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// The most characters of visible text kept for a page.
 pub const TEXT_LIMIT: usize = 200_000;
@@ -22,6 +23,9 @@ pub struct RewrittenDoc {
     pub html: Vec<u8>,
     pub title: Option<String>,
     pub text: String,
+    /// The WHATWG name of the encoding the page was read and written in ("UTF-8", "windows-1252").
+    /// Serve the page with this charset so the frame decodes it the same way.
+    pub encoding: &'static str,
 }
 
 const DNS_PREFETCH_OFF: &str = r#"<meta http-equiv="x-dns-prefetch-control" content="off">"#;
@@ -104,12 +108,13 @@ fn parse_srcset(v: &str) -> Vec<(&str, &str)> {
             while i < n && is_ws(b[i]) {
                 i += 1;
             }
-            let (ds, mut depth) = (i, 0usize);
+            // One level of parentheses, as browsers parse it: the first `)` ends it.
+            let (ds, mut in_parens) = (i, false);
             while i < n {
                 match b[i] {
-                    b'(' => depth += 1,
-                    b')' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => break,
+                    b'(' => in_parens = true,
+                    b')' => in_parens = false,
+                    b',' if !in_parens => break,
                     _ => {}
                 }
                 i += 1;
@@ -552,7 +557,7 @@ pub fn rewrite_html(body: &[u8], charset: Option<&str>, token: &str, role: Frame
     if picked.bom > 0 {
         html.splice(0..0, body[..picked.bom].iter().copied());
     }
-    Ok(RewrittenDoc { html, title, text })
+    Ok(RewrittenDoc { html, title, text, encoding: picked.enc.name() })
 }
 
 fn rewrite_pass(input: &[u8], ctx: &Ctx, base: url::Url, base_set: bool) -> Result<(Vec<u8>, Option<String>, String), String> {
@@ -786,14 +791,11 @@ fn on_element(el: &mut Element, ctx: &Ctx, st: &RefCell<State>) -> HandlerResult
                 }
             }
         }
-        "meta" => {
-            if !rewrite_meta(el, ctx, st)? {
-                return Ok(());
-            }
+        "noscript" if html_ns => {
+            el.remove_and_keep_content();
+            return Ok(());
         }
-        "noscript" if html_ns => el.remove_and_keep_content(),
         "xmp" | "plaintext" if html_ns => el.set_tag_name("pre")?,
-        "video" | "audio" => el.set_attribute("preload", "none")?,
         _ => {}
     }
     rewrite_attributes(el, &tag, ctx, st)
@@ -803,84 +805,143 @@ fn rel_is_forbidden(rel: &str) -> bool {
     rel.split(|c: char| c.is_ascii() && is_ws(c as u8)).any(|t| FORBIDDEN_RELS.iter().any(|f| t.eq_ignore_ascii_case(f)))
 }
 
-/// Returns false when the element was removed.
-fn rewrite_meta(el: &mut Element, ctx: &Ctx, st: &RefCell<State>) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let equiv = el.get_attribute("http-equiv").map(|v| trim_ws(&decode_entities(&v, true)).to_ascii_lowercase());
-    match equiv.as_deref() {
-        Some("content-security-policy") => {
-            el.remove();
-            Ok(false)
+/// An element's attributes, edited in memory and written back once as a new start tag, so the
+/// work per element stays linear however many attributes it has. Duplicates are dropped on read
+/// (the browser keeps only the first).
+struct Attrs {
+    /// (name as written, lowercase name, raw value); `None` once removed.
+    list: Vec<Option<(String, String, String)>>,
+    index: HashMap<String, usize>,
+    changed: bool,
+}
+
+impl Attrs {
+    fn read(el: &Element) -> Self {
+        let mut a = Attrs { list: Vec::new(), index: HashMap::new(), changed: false };
+        for attr in el.attributes() {
+            let lower = attr.name();
+            if a.index.contains_key(&lower) {
+                a.changed = true;
+                continue;
+            }
+            a.index.insert(lower.clone(), a.list.len());
+            a.list.push(Some((attr.name_preserve_case(), lower, attr.value())));
         }
-        Some("refresh") => {
-            let content = el.get_attribute("content").map(|c| decode_entities(&c, true).into_owned()).unwrap_or_default();
-            let Some((delay, Some(target))) = parse_refresh(&content) else { return Ok(true) };
-            let base = st.borrow().base.clone();
-            match map_url_in(trim_ws(&target), &base, ctx.token, ctx.role, ctx.enc) {
-                Some(m) => {
-                    put_attr(el, "content", &escape_attr(&format!("{delay};url={m}")))?;
-                    Ok(true)
-                }
-                None => {
-                    el.remove();
-                    Ok(false)
+        a
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        let i = *self.index.get(name)?;
+        self.list[i].as_ref().map(|(_, _, v)| v.as_str())
+    }
+
+    fn set(&mut self, name: &str, value: String) {
+        match self.index.get(name).copied() {
+            Some(i) if self.list[i].is_some() => {
+                let slot = self.list[i].as_mut().unwrap();
+                if slot.2 != value {
+                    slot.2 = value;
+                    self.changed = true;
                 }
             }
+            _ => {
+                self.index.insert(name.to_string(), self.list.len());
+                self.list.push(Some((name.to_string(), name.to_string(), value)));
+                self.changed = true;
+            }
         }
-        _ => Ok(true),
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some(i) = self.index.remove(name) {
+            if self.list[i].take().is_some() {
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Replaces the start tag when anything changed; otherwise the original bytes stay.
+    fn write(self, el: &mut Element) {
+        if !self.changed {
+            return;
+        }
+        let mut tag = format!("<{}", el.tag_name_preserve_case());
+        for (name, _, value) in self.list.into_iter().flatten() {
+            tag.push(' ');
+            tag.push_str(&name);
+            tag.push_str("=\"");
+            tag.push_str(&value.replace('"', "&quot;"));
+            tag.push('"');
+        }
+        tag.push_str(if el.is_self_closing() { " />" } else { ">" });
+        el.start_tag().replace(&tag, ContentType::Html);
     }
 }
 
-/// Sets an attribute in place; duplicates (the browser keeps only the first) are dropped.
-fn put_attr(el: &mut Element, name: &str, value: &str) -> HandlerResult {
-    if el.attributes().iter().filter(|a| a.name() == name).count() > 1 {
-        el.remove_attribute(name);
-    }
-    el.set_attribute(name, value)?;
-    Ok(())
+/// `None` when the element must be removed; otherwise the new `content`, if the refresh has a URL.
+fn meta_refresh_content(attrs: &Attrs, ctx: &Ctx, base: &url::Url) -> Option<Option<String>> {
+    let content = decode_entities(attrs.get("content").unwrap_or(""), true).into_owned();
+    let Some((delay, Some(target))) = parse_refresh(&content) else { return Some(None) };
+    let m = map_url_in(trim_ws(&target), base, ctx.token, ctx.role, ctx.enc)?;
+    Some(Some(escape_attr(&format!("{delay};url={m}"))))
 }
 
-/// Keeps a value as written: untouched unless it has a raw `<` or duplicates.
-fn keep_raw(el: &mut Element, name: &str, raw: &str) -> HandlerResult {
-    if raw.contains('<') || el.attributes().iter().filter(|a| a.name() == name).count() > 1 {
-        put_attr(el, name, &raw.replace('<', "&lt;"))?;
-    }
-    Ok(())
-}
-
-fn keeps_data_url(el: &Element, tag: &str, attr: &str) -> bool {
+fn keeps_data_url(attrs: &Attrs, tag: &str, attr: &str) -> bool {
     match (tag, attr) {
         ("img" | "source", "src") | ("video", "poster") | ("image" | "feimage", "href" | "xlink:href") => true,
-        ("input", "src") => el.get_attribute("type").is_some_and(|t| trim_ws(&decode_entities(&t, true)).eq_ignore_ascii_case("image")),
+        ("input", "src") => attrs.get("type").is_some_and(|t| trim_ws(&decode_entities(t, true)).eq_ignore_ascii_case("image")),
         _ => false,
     }
 }
 
+/// Rewrites the attributes (a meta CSP, or a refresh that can't be mapped, removes the element).
 fn rewrite_attributes(el: &mut Element, tag: &str, ctx: &Ctx, st: &RefCell<State>) -> HandlerResult {
     let base = st.borrow().base.clone();
-    let names: Vec<String> = el.attributes().iter().map(|a| a.name()).collect();
-    for name in &names {
-        if name.starts_with("on") || matches!(name.as_str(), "ping" | "srcdoc" | "attributionsrc") || name.contains('<') {
-            el.remove_attribute(name);
+    let mut a = Attrs::read(el);
+    if tag == "meta" {
+        let equiv = a.get("http-equiv").map(|v| trim_ws(&decode_entities(v, true)).to_ascii_lowercase());
+        match equiv.as_deref() {
+            Some("content-security-policy") => {
+                el.remove();
+                return Ok(());
+            }
+            Some("refresh") => match meta_refresh_content(&a, ctx, &base) {
+                None => {
+                    el.remove();
+                    return Ok(());
+                }
+                Some(Some(content)) => a.set("content", content),
+                Some(None) => {}
+            },
+            _ => {}
         }
     }
+    let removed: Vec<String> = a
+        .index
+        .keys()
+        .filter(|n| n.starts_with("on") || matches!(n.as_str(), "ping" | "srcdoc" | "attributionsrc") || n.contains('<'))
+        .cloned()
+        .collect();
+    for name in removed {
+        a.remove(&name);
+    }
     for attr in URL_ATTRS {
-        let Some(raw) = el.get_attribute(attr) else { continue };
+        let Some(raw) = a.get(attr).map(str::to_string) else { continue };
         let value = decode_entities(&raw, true);
         let v = trim_ws(&value);
+        // Empty and in-page (`#`) references resolve against the frame's own torweb URL.
         if v.is_empty() || v.starts_with('#') {
-            // Empty and in-page references resolve against the frame's own torweb URL.
-            keep_raw(el, attr, &raw)?;
             continue;
         }
         let role = if attr == "src" && matches!(tag, "iframe" | "frame") { FrameRole::Nested } else { ctx.role };
         match map_url_in(v, &base, ctx.token, role, ctx.enc) {
-            Some(m) => put_attr(el, attr, &escape_attr(&m))?,
-            None if is_data_url(v) && keeps_data_url(el, tag, attr) => keep_raw(el, attr, &raw)?,
-            None => el.remove_attribute(attr),
+            Some(m) => a.set(attr, escape_attr(&m)),
+            None if is_data_url(v) && keeps_data_url(&a, tag, attr) => {}
+            None => a.remove(attr),
         }
     }
     for attr in SRCSET_ATTRS {
-        let Some(raw) = el.get_attribute(attr) else { continue };
+        let Some(raw) = a.get(attr).map(str::to_string) else { continue };
         let value = decode_entities(&raw, true);
         let keep_data = matches!(tag, "img" | "source");
         let parts: Vec<String> = parse_srcset(&value)
@@ -891,16 +952,16 @@ fn rewrite_attributes(el: &mut Element, tag: &str, ctx: &Ctx, st: &RefCell<State
             })
             .collect();
         if parts.is_empty() {
-            el.remove_attribute(attr);
+            a.remove(attr);
         } else {
-            put_attr(el, attr, &escape_attr(&parts.join(", ")))?;
+            a.set(attr, escape_attr(&parts.join(", ")));
         }
     }
-    if let Some(raw) = el.get_attribute("style") {
+    if let Some(raw) = a.get("style").map(str::to_string) {
         let value = decode_entities(&raw, true);
         let css = css_rewrite(&value, &base, ctx.token, ctx.role);
         if css != value {
-            put_attr(el, "style", &escape_attr(&css))?;
+            a.set("style", escape_attr(&css));
         }
     }
     let target = match tag {
@@ -908,16 +969,20 @@ fn rewrite_attributes(el: &mut Element, tag: &str, ctx: &Ctx, st: &RefCell<State
         "button" | "input" => Some("formtarget"),
         _ => None,
     };
-    if let Some(t) = target.filter(|t| el.has_attribute(t)) {
-        put_attr(el, t, "_self")?;
+    if let Some(t) = target.filter(|t| a.get(t).is_some()) {
+        a.set(t, "_self".to_string());
     }
-    // No raw `<` left in any value, so no markup can hide in one.
-    let with_lt: Vec<String> = el.attributes().iter().filter(|a| a.value().contains('<')).map(|a| a.name()).collect();
-    for name in with_lt {
-        if let Some(v) = el.get_attribute(&name) {
-            put_attr(el, &name, &v.replace('<', "&lt;"))?;
+    if matches!(tag, "video" | "audio") {
+        a.set("preload", "none".to_string());
+    }
+    // No raw `<` left in any value, so no markup can hide in one. One pass over the list.
+    for slot in a.list.iter_mut().flatten() {
+        if slot.2.contains('<') {
+            slot.2 = slot.2.replace('<', "&lt;");
+            a.changed = true;
         }
     }
+    a.write(el);
     Ok(())
 }
 
@@ -1466,6 +1531,8 @@ fn strip_font_face_local(s: &str) -> Cow<'_, str> {
                 }
                 let Some(open) = (i..b.len()).find(|&k| b[k] == b'{' || b[k] == b';') else { break };
                 if b[open] == b';' {
+                    // Resume past the `;`, so repeated keywords can't make this quadratic.
+                    i = open + 1;
                     continue;
                 }
                 let mut depth = 0usize;
@@ -2052,8 +2119,64 @@ mod tests {
     }
 
     #[test]
+    fn the_encoding_used_is_reported() {
+        let enc = |b: &[u8], cs: Option<&str>| rewrite_html(b, cs, TOK, FrameRole::Top, &doc()).unwrap().encoding;
+        assert_eq!(enc(b"<p>x</p>", Some("windows-1252")), "windows-1252");
+        assert_eq!(enc(b"<p>x</p>", Some("latin1")), "windows-1252");
+        assert_eq!(enc(b"<meta charset=shift_jis><p>x</p>", None), "Shift_JIS");
+        assert_eq!(enc(b"<p>x</p>", None), "UTF-8");
+        assert_eq!(enc(b"<p>x</p>", Some("no-such-label")), "UTF-8");
+        assert_eq!(enc(b"\xEF\xBB\xBF<p>x</p>", Some("windows-1252")), "UTF-8");
+    }
+
+    #[test]
     fn untouched_markup_is_byte_identical() {
         let input = "<!DOCTYPE html>\n<html><head><title>X</title></head><body><p class=a id=\"b\">Hi <b>there</b> &copy; 2026</p></body></html>";
         assert_eq!(rw(input), input.replace("<head>", &format!("<head>{META}")));
+    }
+
+    #[test]
+    fn srcset_nested_parens_cannot_hide_a_candidate() {
+        // Browsers track one level of parentheses: the first `)` ends it, the next `,` ends the
+        // candidate, so `https://evil.example/y.png 2x` is a real second candidate.
+        for page in [
+            r#"<img srcset="/a.png 1x((), https://evil.example/y.png 2x">"#,
+            r#"<picture><source srcset="/a.png 1x((), https://evil.example/y.png 2x"></picture>"#,
+        ] {
+            if let Ok(r) = rewrite_html(page.as_bytes(), None, TOK, FrameRole::Top, &doc()) {
+                let out = String::from_utf8(r.html).unwrap();
+                assert!(!out.contains("https://evil.example"), "{out}");
+                assert!(out.contains(&format!("http://torweb.localhost/{TOK}/https/evil.example/y.png 2x")), "{out}");
+            }
+        }
+        assert_eq!(parse_srcset("/a.png 1x((), /b.png 2x"), vec![("/a.png", "1x(()"), ("/b.png", "2x")]);
+    }
+
+    #[test]
+    fn many_attributes_rewrite_in_linear_time() {
+        for attr in [r#" d{}="<""#, " on{}=x", r#" href="/{}""#] {
+            let mut page = String::from("<a");
+            for i in 0..50_000 {
+                page.push_str(&attr.replace("{}", &i.to_string()));
+            }
+            page.push_str(">x</a>");
+            let start = std::time::Instant::now();
+            let _ = rewrite_html(page.as_bytes(), None, TOK, FrameRole::Top, &doc());
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{attr}: {:?}", start.elapsed());
+        }
+        // Duplicates and case still follow the browser: the first wins, SVG names keep their case.
+        let out = rw(r#"<svg viewBox="0 0 1 1"><a href="/one" HREF="/two" onclick="x" title="a<b">x</a></svg>"#);
+        assert_eq!(all(&out, "href"), vec![t("/one")]);
+        assert!(out.contains(r#"viewBox="0 0 1 1""#), "{out}");
+        assert_eq!(attr(&out, "a", "title").as_deref(), Some("a&lt;b"));
+    }
+
+    #[test]
+    fn font_face_scan_is_linear() {
+        let sheet = url::Url::parse("https://site.example/css/s.css").unwrap();
+        let css = format!("{};", "@font-face ".repeat(100_000));
+        let start = std::time::Instant::now();
+        let _ = rewrite_css(&css, TOK, &sheet);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 }
