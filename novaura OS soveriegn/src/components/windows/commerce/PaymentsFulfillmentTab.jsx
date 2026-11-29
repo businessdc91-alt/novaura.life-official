@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CreditCard, ShieldAlert, CheckCircle2, RotateCcw, Truck, FlaskConical } from 'lucide-react';
 import { PAYMENT_RAILS } from '../../../services/commerce/paymentAdapters.js';
 import { formatCentsUsd, isSandboxTestOrder } from '../../../services/commerce/pricingEngine.js';
+import { LIVE_CHECKOUT_RAILS, liveCheckoutRail } from '../../../services/commerce/storefrontBuilder.js';
 
 export default function PaymentsFulfillmentTab({
   activeStore,
@@ -63,9 +64,10 @@ export default function PaymentsFulfillmentTab({
   return (
     <div className="space-y-5">
       {/* Multi-Rail Payment Architecture */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-        {PAYMENT_RAILS.map((rail) => {
-          const isPrimary = (activeStore.primaryRail || 'square') === rail.id;
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        {/* M1: PayPal is hidden until PayPal checkout is really implemented. */}
+        {PAYMENT_RAILS.filter((rail) => LIVE_CHECKOUT_RAILS.includes(rail.id)).map((rail) => {
+          const isPrimary = liveCheckoutRail(activeStore.primaryRail) === rail.id;
           return (
             <div
               key={rail.id}

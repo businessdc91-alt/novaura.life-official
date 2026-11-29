@@ -12,7 +12,7 @@
  * double-entry `commerce_ledger` (5% net-profit platform split).
  */
 
-import { buildStandaloneStorefrontHtml } from './storefrontBuilder.js';
+import { buildStandaloneStorefrontHtml, liveCheckoutRail } from './storefrontBuilder.js';
 import {
   listStores,
   processOrderThroughGuardrails,
@@ -223,7 +223,7 @@ export function buildTunnelStorePayload({
     storeId: String(store.id || ''),
     slug: String(store.slug),
     name: String(store.name || 'Sovereign Store'),
-    primaryRail: String(store.primaryRail || 'square'),
+    primaryRail: liveCheckoutRail(store.primaryRail),
     fundingMode: String(store.fundingMode || 'instant_float'),
     html,
     products: (Array.isArray(products) ? products : []).map((p) => ({
@@ -246,7 +246,6 @@ export function buildTunnelStorePayload({
       stripeWebhookSecret: String(webhookSecrets.stripeWebhookSecret || ''),
       squareSignatureKey: String(webhookSecrets.squareSignatureKey || ''),
       squareNotificationUrl: String(webhookSecrets.squareNotificationUrl || ''),
-      paypalWebhookToken: String(webhookSecrets.paypalWebhookToken || ''),
     },
     gatewayCreds: {
       stripeSecretKey: String(gatewayCreds.stripeSecretKey || ''),
@@ -693,6 +692,9 @@ export function buildMobileQrTargets(status, storeSlug = '') {
 /**
  * Render a high-resolution 1024×1200 printable POS / Flyer QR card PNG for a live storefront URL.
  */
+// M1: PayPal / Venmo are not offered until PayPal checkout is really implemented.
+export const POS_SIGN_PAYMENT_METHODS = 'Cards • Apple Pay • Google Pay • Cash App Pay';
+
 export function renderPrintableQrSignPng({ storeName, url, badge = 'SCAN TO SHOP LIVE' }) {
   if (typeof document === 'undefined') return '';
   const canvas = document.createElement('canvas');
@@ -731,7 +733,7 @@ export function renderPrintableQrSignPng({ storeName, url, badge = 'SCAN TO SHOP
 
   ctx.fillStyle = '#64748b';
   ctx.font = '600 22px system-ui, sans-serif';
-  ctx.fillText('Cards • Apple Pay • Cash App Pay • PayPal • Venmo', canvas.width / 2, 1105);
+  ctx.fillText(POS_SIGN_PAYMENT_METHODS, canvas.width / 2, 1105);
 
   return canvas.toDataURL('image/png');
 }

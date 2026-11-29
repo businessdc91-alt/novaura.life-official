@@ -33,9 +33,18 @@ const ALLOWED_CHECKOUT_REDIRECT_HOSTS = [
   'square.link',
   'squareup.com',
   'squareupsandbox.com',
-  'paypal.com',
-  'sandbox.paypal.com',
 ];
+
+/**
+ * Rails a buyer can pay with at live checkout. M1: PayPal (and Venmo through it) stays out until
+ * PayPal checkout, capture and verified webhooks are really implemented.
+ */
+export const LIVE_CHECKOUT_RAILS = Object.freeze(['square', 'stripe']);
+
+export function liveCheckoutRail(rail) {
+  const r = String(rail || '').trim().toLowerCase();
+  return LIVE_CHECKOUT_RAILS.includes(r) ? r : 'square';
+}
 
 export function isSafeCheckoutRedirectUrl(rawUrl, currentHostname = '') {
   const nextUrl = String(rawUrl || '').trim();
@@ -107,7 +116,7 @@ export function buildStandaloneStorefrontHtml({
     mode,
     apiBaseUrl: safeApiBase,
     fundingMode: String(store.fundingMode || 'instant_float'),
-    primaryRail: String(store.primaryRail || 'square'),
+    primaryRail: liveCheckoutRail(store.primaryRail),
     products: catalogPayload,
   };
 
@@ -168,7 +177,7 @@ export function buildStandaloneStorefrontHtml({
 
 <div class="toolbar">
   <input id="search-input" class="search" type="search" placeholder="Search merchandise..." />
-  <span class="badge">Accepts Cards &bull; Apple Pay &bull; Cash App Pay &bull; PayPal &bull; Venmo</span>
+  <span class="badge">Accepts Cards &bull; Apple Pay &bull; Google Pay &bull; Cash App Pay</span>
 </div>
 
 <main id="product-grid" class="grid"></main>
@@ -207,7 +216,6 @@ export function buildStandaloneStorefrontHtml({
       <select name="rail" id="rail-select">
         <option value="square">Square (Cards, Apple Pay &amp; Cash App Pay)</option>
         <option value="stripe">Stripe (Cards, Apple Pay &amp; Cash App Pay)</option>
-        <option value="paypal">PayPal Commerce (PayPal &amp; Venmo)</option>
       </select>
       <div id="checkout-status"></div>
       <button class="btn btn-primary" type="submit">Proceed to Secure Checkout</button>
@@ -221,7 +229,7 @@ export function buildStandaloneStorefrontHtml({
 (() => {
   const BOOT = ${safeJsonForScript(bootPayload)};
   const CART_KEY = 'novaura_cart:' + BOOT.slug;
-  const ALLOWED_CHECKOUT_HOSTS = ['checkout.stripe.com','pay.stripe.com','square.link','squareup.com','squareupsandbox.com','paypal.com','sandbox.paypal.com'];
+  const ALLOWED_CHECKOUT_HOSTS = ['checkout.stripe.com','pay.stripe.com','square.link','squareup.com','squareupsandbox.com'];
   const fmt = (c) => '$' + ((Number(c) || 0) / 100).toFixed(2);
   const esc = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   const safeImg = (u) => {
@@ -351,7 +359,7 @@ export function buildStandaloneStorefrontHtml({
       return;
     }
     if (!BOOT.apiBaseUrl) {
-      statusEl.innerHTML = '<div class="notice">Static ' + esc(BOOT.mode) + ' mode: attach your live HTTPS Storefront Backend URL in Sovereign Commerce Studio &rarr; Domains &amp; Hosting to accept live Square / Stripe / PayPal / Venmo payments.</div>';
+      statusEl.innerHTML = '<div class="notice">Static ' + esc(BOOT.mode) + ' mode: attach your live HTTPS Storefront Backend URL in Sovereign Commerce Studio &rarr; Domains &amp; Hosting to accept live Square / Stripe payments.</div>';
       return;
     }
     const fd = new FormData(e.target);

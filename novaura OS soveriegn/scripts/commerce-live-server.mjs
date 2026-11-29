@@ -150,13 +150,6 @@ function verifySquareSig(sigKey, notificationUrl, rawBodyBuf, headerB64) {
     : { ok: false, error: 'Square webhook HMAC-SHA256 verification failed.' };
 }
 
-function parseUsdDecimalToCents(val) {
-  if (val === undefined || val === null) return null;
-  const n = Number(val);
-  if (!Number.isFinite(n) || n < 0 || n > 10_000_000) return null;
-  return Math.round(n * 100);
-}
-
 // No event-age window (mirrors tunnel_rules.rs): Square keeps the original created_at and
 // redelivers failed webhooks for up to 72 h. The signature plus the bounded event-id dedup stop
 // replays, and an order that is already paid never changes.
@@ -206,28 +199,6 @@ function classifyWebhookEvent(rail, evt) {
     const rawAmt = pay?.amount_money?.amount;
     const amountCents = typeof rawAmt === 'number' && Number.isFinite(rawAmt) ? Math.round(rawAmt) : null;
     return { ok: true, action: 'mark_paid', eventId, matchedOrderId, gatewayRef, amountCents };
-  }
-
-  if (rail === 'paypal') {
-    const eventId = String(evt?.id || '').trim();
-    const eventType = String(evt?.event_type || '');
-    if (eventType !== 'PAYMENT.CAPTURE.COMPLETED') {
-      return {
-        ok: true,
-        action: 'ignore',
-        eventId,
-        reason: `Ignored non-capture PayPal event (event_type='${eventType}').`,
-      };
-    }
-    const matchedOrderId = String(
-      evt?.resource?.custom_id ||
-        evt?.resource?.invoice_id ||
-        evt?.data?.object?.client_reference_id ||
-        evt?.orderId ||
-        ''
-    ).trim();
-    const amountCents = parseUsdDecimalToCents(evt?.resource?.amount?.value);
-    return { ok: true, action: 'mark_paid', eventId, matchedOrderId, amountCents };
   }
 
   return { ok: false, error: `Unsupported webhook rail '${rail}'.` };
@@ -315,14 +286,14 @@ document.getElementById('confirm-btn').onclick = async () => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Confirmation failed');
-    window.location.href = '/checkout/success?order=' + encodeURIComponent('${escapeHtml(order.id)}');
+    window.location.href = '/checkout/success?order=' + encodeURIComponent('${escapeHtml(order.id)}') + '&token=' + encodeURIComponent('${escapeHtml(token)}');
   } catch (e) {
     btn.disabled = false; btn.textContent = 'Confirm Sandbox Test Order (No Card Charged)';
     msg.textContent = e.message || 'Could not confirm order.';
   }
 };
 </script>`
-    : `<div class="note">Add your live Stripe / Square / PayPal credentials in Sovereign Commerce Studio to accept live charges.</div>`;
+    : `<div class="note">Add your live Stripe / Square credentials in Sovereign Commerce Studio to accept live charges.</div>`;
 
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Checkout Review — ${escapeHtml(storeName)}</title>
@@ -347,13 +318,33 @@ body{font-family:system-ui,sans-serif;background:#020617;color:#f8fafc;margin:0;
 </div></body></html>`;
 }
 
-function renderReturnHtml(paid, orderId) {
-  const title = paid ? 'Order Received & Synced' : 'Checkout Cancelled';
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>${title}</title>
-<style>body{font-family:system-ui,sans-serif;background:#020617;color:#f8fafc;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:24px}.box{max-width:440px;background:#0f172a;border:1px solid #1e293b;border-radius:18px;padding:28px;text-align:center}.pill{display:inline-block;padding:4px 12px;border-radius:999px;font-family:monospace;font-size:12px;border:1px solid #10b981;color:#10b981;margin-bottom:10px}</style>
-</head><body><div class="box"><div class="pill" data-testid="receipt-order-id">${escapeHtml(orderId || 'SOVEREIGN COMMERCE')}</div><h1>${title}</h1><p style="color:#94a3b8;font-size:14px">Your order has been securely synced to Sovereign Commerce Studio.</p></div></body></html>`;
+// M3 (mirrors tunnel_rules.rs checkout_return_view): only a real order whose HMAC token checks out
+// gets a status; anything else gets a neutral page that claims nothing and echoes no id.
+export function checkoutReturnView(isSuccessRoute, order) {
+  if (!isSuccessRoute) return 'cancelled';
+  if (!order) return 'unverified';
+  if (order.status === 'PAID_WEBHOOK_VERIFIED') return 'payment_confirmed';
+  if (order.paymentMode === 'local_sandbox_test' || order.status === SANDBOX_HOLD_STATUS) return 'sandbox_recorded';
+  return 'payment_processing';
 }
+
+const RETURN_VIEWS = {
+  payment_confirmed: ['Payment confirmed — order received', 'Thank you. The store has your paid order and will email shipping updates.', '#10b981'],
+  payment_processing: ['Payment processing', 'The payment provider has not confirmed this payment yet. You will get an email from the store once it does. Nothing more to do here.', '#f59e0b'],
+  sandbox_recorded: ['Sandbox test order recorded', 'This was a test checkout: no card was charged, no payment was taken and nothing will ship.', '#94a3b8'],
+  cancelled: ['Checkout cancelled', 'You left checkout before paying. You can return to the store whenever you are ready.', '#f59e0b'],
+  unverified: ['Checkout status unavailable', 'We could not confirm an order from this link. If you paid, the store will email your confirmation.', '#94a3b8'],
+};
+
+function renderReturnHtml(view, orderId) {
+  const [title, text, accent] = RETURN_VIEWS[view] || RETURN_VIEWS.unverified;
+  const pill = view === 'unverified' || view === 'cancelled' || !orderId ? 'SOVEREIGN COMMERCE' : orderId;
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${escapeHtml(title)}</title>
+<style>body{font-family:system-ui,sans-serif;background:#020617;color:#f8fafc;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:24px}.box{max-width:440px;background:#0f172a;border:1px solid #1e293b;border-radius:18px;padding:28px;text-align:center}.pill{display:inline-block;padding:4px 12px;border-radius:999px;font-family:monospace;font-size:12px;border:1px solid ${accent};color:${accent};margin-bottom:10px}</style>
+</head><body><div class="box"><div class="pill" data-testid="receipt-order-id">${escapeHtml(pill)}</div><h1>${escapeHtml(title)}</h1><p style="color:#94a3b8;font-size:14px">${escapeHtml(text)}</p></div></body></html>`;
+}
+
 
 // Token bucket per client (mirrors tunnel_rules.rs RateLimiter): `check` returns 0 when allowed,
 // otherwise the Retry-After seconds. The table is bounded to `maxKeys` clients.
@@ -608,7 +599,6 @@ export function createLiveCommerceServer({
       webhookUrls: {
         stripe: `${base}/api/webhooks/stripe`,
         square: `${base}/api/webhooks/square`,
-        paypal: `${base}/api/webhooks/paypal`,
       },
       cloudflaredRunning: Boolean(pub && state.running),
       tunnelError: '',
@@ -711,6 +701,10 @@ export function createLiveCommerceServer({
       if (pathname === '/api/admin/stop' && method === 'POST') {
         if (!checkAdmin(req)) return sendJson(res, 401, { error: 'Unauthorized' }, corsHeaders);
         state.running = false;
+        // M4: a later start must not keep serving stores published before Stop. Orders stay, so
+        // paid orders that have not synced yet are never lost.
+        state.stores.clear();
+        state.activeSlug = '';
         return sendJson(res, 200, { ok: true, running: false }, corsHeaders);
       }
 
@@ -780,7 +774,13 @@ export function createLiveCommerceServer({
         }
 
         if (pathname === '/checkout/success' || pathname === '/checkout/cancel') {
-          return sendHtml(res, 200, renderReturnHtml(pathname === '/checkout/success', u.searchParams.get('order') || ''));
+          const oid = u.searchParams.get('order') || '';
+          const tok = u.searchParams.get('token') || '';
+          const found = state.orders.find((o) => o.id === oid);
+          const verified =
+            found && tok && safeTimingEqual(Buffer.from(orderToken(oid), 'utf8'), Buffer.from(tok, 'utf8')) ? found : null;
+          const view = checkoutReturnView(pathname === '/checkout/success', verified);
+          return sendHtml(res, 200, renderReturnHtml(view, verified ? verified.id : ''));
         }
       }
 
@@ -798,8 +798,8 @@ export function createLiveCommerceServer({
         if (!store) return sendJson(res, 404, { error: 'Store not found' }, corsHeaders);
         const body = parseJsonBody(await readRawBodyBuffer(req, MAX_PUBLIC_BODY_BYTES));
         const rail = String(body.rail || store.primaryRail || 'square').toLowerCase();
-        if (!['square', 'stripe', 'paypal'].includes(rail)) {
-          return sendJson(res, 400, { error: 'Unsupported payment rail.' }, corsHeaders);
+        if (!['square', 'stripe'].includes(rail)) {
+          return sendJson(res, 400, { error: 'Unsupported payment rail. Choose Square or Stripe.' }, corsHeaders);
         }
         const rawShip = body.shipping && typeof body.shipping === 'object' ? body.shipping : {};
         const shipping = {
@@ -938,8 +938,9 @@ export function createLiveCommerceServer({
         return sendJson(res, 200, { ok: true, orderId: ord.id, status: ord.status }, corsHeaders);
       }
 
-      // Verified Payment Webhooks (Stripe / Square / PayPal) with strict paid-event allowlist & idempotency
-      const mWh = pathname.match(/^\/api\/webhooks\/(stripe|square|paypal)$/);
+      // Verified Payment Webhooks (Stripe / Square) with strict paid-event allowlist & idempotency.
+      // M1: no PayPal route until PayPal is really implemented (no made-up token header).
+      const mWh = pathname.match(/^\/api\/webhooks\/(stripe|square)$/);
       if (method === 'POST' && mWh) {
         const rail = mWh[1];
         const rawBuf = await readRawBodyBuffer(req, MAX_PUBLIC_BODY_BYTES);
@@ -969,13 +970,6 @@ export function createLiveCommerceServer({
               rawBuf,
               req.headers['x-square-hmacsha256-signature']
             );
-          } else if (rail === 'paypal') {
-            const tok = String(req.headers['x-novaura-paypal-token'] || '');
-            check =
-              secrets.paypalWebhookToken &&
-              safeTimingEqual(Buffer.from(String(secrets.paypalWebhookToken), 'utf8'), Buffer.from(tok, 'utf8'))
-                ? { ok: true }
-                : { ok: false, error: 'Invalid PayPal webhook token.' };
           }
           if (check?.ok) {
             verifiedCheck = check;

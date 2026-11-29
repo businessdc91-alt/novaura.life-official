@@ -26,6 +26,7 @@ import {
   getTunnelPreferences,
   saveTunnelPreferences,
   isPublicTunnelMode,
+  POS_SIGN_PAYMENT_METHODS,
 } from '../../src/services/commerce/tunnelService.js';
 import {
   buildStandaloneStorefrontHtml,
@@ -589,7 +590,8 @@ test('8. P3-H3: Open redirect (//evil.com, /\\evil.com, javascript:, untrusted h
   assert.equal(isSafeCheckoutRedirectUrl('/checkout/review?order=ord_1&token=abc'), true);
   assert.equal(isSafeCheckoutRedirectUrl('https://checkout.stripe.com/c/pay/cs_test_123'), true);
   assert.equal(isSafeCheckoutRedirectUrl('https://square.link/u/xyz123'), true);
-  assert.equal(isSafeCheckoutRedirectUrl('https://www.paypal.com/checkoutnow?token=123'), true);
+  // M1: PayPal is not a live checkout rail, so its hosts are no longer an allowed redirect.
+  assert.equal(isSafeCheckoutRedirectUrl('https://www.paypal.com/checkoutnow?token=123'), false);
 
   // Hostile open-redirect vectors MUST ALL be blocked
   assert.equal(isSafeCheckoutRedirectUrl('//evil.com/phish'), false);
@@ -704,7 +706,8 @@ test('10. P3-C7 & P3-C4 & P3-H8: Companion server random adminToken, loopback-on
     const downRes = await fetch(`${url}/s/${store.slug}`);
     assert.equal(downRes.status, 503);
 
-    await syncStoreToRunningTunnel({ store, products: [prod], companionUrl: url, adminToken });
+    // M4: Stop cleared the published store (and its in-memory secrets), so Go Live sends them again.
+    await syncStoreToRunningTunnel({ store, products: [prod], companionUrl: url, adminToken, webhookSecrets: { squareSignatureKey: sqKey, squareNotificationUrl: sqUrl } });
     const upRes = await fetch(`${url}/s/${store.slug}`);
     assert.equal(upRes.status, 200);
 
@@ -1228,5 +1231,78 @@ test('21. I2: sandbox test orders in Commerce Studio are capped per store and ne
     assert.ok(orders.some((o) => o.id === 'ord_live_real_keep' && o.status === 'PAID_READY_TO_FULFILL'), 'real order untouched');
   } finally {
     restoreDb();
+  }
+});
+
+test('22. M1: PayPal is not offered or accepted anywhere in live checkout until it is really implemented', async () => {
+  const store = createBlankStore({ name: 'Rail Honesty Store', primaryRail: 'paypal' });
+  const payload = buildTunnelStorePayload({
+    store,
+    products: [{ id: 'p1', sku: 'R-1', title: 'Clay Mug', retailCents: 1800 }],
+    webhookSecrets: { paypalWebhookToken: 'x' },
+  });
+  assert.equal(payload.webhookSecrets.paypalWebhookToken, undefined, 'no made-up PayPal token is sent to the server');
+  assert.notEqual(payload.primaryRail, 'paypal', 'an unsupported primary rail falls back to a real one');
+  assert.ok(!/paypal|venmo/i.test(payload.html), 'storefront offers no PayPal / Venmo choice or badge');
+  assert.equal(isSafeCheckoutRedirectUrl('https://www.paypal.com/checkoutnow?token=123'), false);
+  assert.ok(!/paypal|venmo/i.test(POS_SIGN_PAYMENT_METHODS), POS_SIGN_PAYMENT_METHODS);
+
+  const ctx = await startCompanionStore({ name: 'Rail Honesty Live', webhookSecrets: { paypalWebhookToken: 'tok' } });
+  try {
+    const { res } = await createCheckout(ctx.url, ctx.store.slug, ctx.prod.id, { rail: 'paypal' });
+    assert.equal(res.status, 400, 'paypal rail refused');
+    const wh = await fetch(`${ctx.url}/api/webhooks/paypal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Novaura-Paypal-Token': 'tok' },
+      body: JSON.stringify({ id: 'WH-1', event_type: 'PAYMENT.CAPTURE.COMPLETED', resource: { custom_id: 'x' } }),
+    });
+    assert.equal(wh.status, 404, 'no PayPal webhook route with a made-up header');
+    const pulse = await getCommerceTunnelStatus({ companionUrl: ctx.url, adminToken: ctx.adminToken });
+    assert.equal(pulse.webhookUrls.paypal, undefined);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('23. M3: the checkout return page only claims an order for a real, token-checked order', async () => {
+  const ctx = await startCompanionStore({ name: 'Receipt Honesty Store', allowLocalTestCheckout: true });
+  try {
+    const fake = await (await fetch(`${ctx.url}/checkout/success?order=ord_fake_123`)).text();
+    assert.ok(!/Order Received/i.test(fake), 'no claim for an unknown order');
+    assert.ok(!fake.includes('ord_fake_123'), 'unverified ids are not echoed');
+    assert.match(fake, /couldn.t confirm|could not confirm/i);
+
+    const { body } = await createCheckout(ctx.url, ctx.store.slug, ctx.prod.id);
+    const token = new URL(body.checkoutUrl, ctx.url).searchParams.get('token');
+    const wrongToken = await (await fetch(`${ctx.url}/checkout/success?order=${body.orderId}&token=${'0'.repeat(32)}`)).text();
+    assert.ok(!/Order Received|Payment confirmed/i.test(wrongToken));
+    const pending = await (await fetch(`${ctx.url}/checkout/success?order=${body.orderId}&token=${token}`)).text();
+    assert.match(pending, /Payment processing/i, 'an unpaid real order says processing, not received');
+
+    await fetch(`${ctx.url}/api/stores/${ctx.store.slug}/confirm-local`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ orderId: body.orderId, token }),
+    });
+    const sandbox = await (await fetch(`${ctx.url}/checkout/success?order=${body.orderId}&token=${token}`)).text();
+    assert.match(sandbox, /Sandbox test order recorded/i);
+    assert.match(sandbox, /no payment/i);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('24. M4: Stop clears published stores, so an earlier store is not served after a restart', async () => {
+  const ctx = await startCompanionStore({ name: 'First Store Stop' });
+  try {
+    assert.equal((await fetch(`${ctx.url}/s/${ctx.store.slug}`)).status, 200);
+    await fetch(`${ctx.url}/api/admin/stop`, { method: 'POST', headers: { 'X-Admin-Sync-Token': ctx.adminToken } });
+    await fetch(`${ctx.url}/api/admin/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Sync-Token': ctx.adminToken },
+      body: JSON.stringify({ slug: 'second-store', name: 'Second', html: '<p>2</p>', products: [] }),
+    });
+    assert.equal((await fetch(`${ctx.url}/s/second-store`)).status, 200);
+    assert.equal((await fetch(`${ctx.url}/s/${ctx.store.slug}`)).status, 404, 'stale store must not be served');
+  } finally {
+    await ctx.stop();
   }
 });

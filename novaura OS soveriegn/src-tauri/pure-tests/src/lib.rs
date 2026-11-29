@@ -195,30 +195,13 @@ mod tunnel_hardening_tests {
             WebhookEventAction::Ignore { .. }
         ));
 
-        // PayPal capture completed -> MarkPaid; denied -> Ignore
+        // M1: PayPal is not a live rail until it is really implemented: its events are refused.
         let pp_ok = serde_json::json!({
             "id": "WH-PP-1",
             "event_type": "PAYMENT.CAPTURE.COMPLETED",
             "resource": { "custom_id": "ord_pp_1", "amount": { "value": "84.97" } }
         });
-        assert_eq!(
-            classify_webhook_event("paypal", &pp_ok).unwrap(),
-            WebhookEventAction::MarkPaid {
-                event_id: "WH-PP-1".into(),
-                matched_order_id: "ord_pp_1".into(),
-                gateway_ref: String::new(),
-                amount_cents: Some(8497),
-            }
-        );
-        let pp_bad = serde_json::json!({
-            "id": "WH-PP-2",
-            "event_type": "PAYMENT.CAPTURE.DENIED",
-            "resource": { "custom_id": "ord_pp_1" }
-        });
-        assert!(matches!(
-            classify_webhook_event("paypal", &pp_bad).unwrap(),
-            WebhookEventAction::Ignore { .. }
-        ));
+        assert!(classify_webhook_event("paypal", &pp_ok).is_err());
     }
 
     #[test]
@@ -423,6 +406,38 @@ mod tunnel_fix_wave_tests {
         for bad in ["http://shop.example.com", "javascript:alert(1)", "https://evil.com/x?y=1"] {
             assert!(validate_public_origin_for_mode(LocalOnly, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn m1_paypal_is_not_a_live_rail_and_has_no_webhook_route() {
+        assert!(is_live_checkout_rail("square"));
+        assert!(is_live_checkout_rail("stripe"));
+        assert!(!is_live_checkout_rail("paypal"));
+        assert!(!is_live_checkout_rail(""));
+        assert_eq!(classify_tunnel_route("POST", "/api/webhooks/paypal", "", None), TunnelRoute::NotFound);
+        assert_eq!(classify_tunnel_route("POST", "/api/webhooks/stripe", "", None), TunnelRoute::Webhook { rail: "stripe".into() });
+        assert!(classify_webhook_event("paypal", &serde_json::json!({"event_type": "PAYMENT.CAPTURE.COMPLETED"})).is_err());
+        assert!(!allowed_payment_gateway_url("https://api-m.paypal.com/v2/checkout/orders"));
+    }
+
+    #[test]
+    fn m3_return_page_only_claims_a_real_token_checked_order() {
+        // Route carries the token; ids and tokens of the wrong shape are dropped.
+        assert_eq!(
+            classify_tunnel_route("GET", "/checkout/success", "order=ord_live_1_2&token=abcdef0123456789abcdef0123456789", None),
+            TunnelRoute::CheckoutReturn { paid: true, order_id: "ord_live_1_2".into(), token: "abcdef0123456789abcdef0123456789".into() }
+        );
+        assert_eq!(
+            classify_tunnel_route("GET", "/checkout/success", "order=<script>&token=x", None),
+            TunnelRoute::CheckoutReturn { paid: true, order_id: String::new(), token: String::new() }
+        );
+        // No verified order (unknown id or bad token): a neutral page, never "received".
+        assert_eq!(checkout_return_view(true, None), ReturnView::Unverified);
+        assert_eq!(checkout_return_view(true, Some((PAID_ORDER_STATUS, "live_gateway"))), ReturnView::PaymentConfirmed);
+        assert_eq!(checkout_return_view(true, Some(("AWAITING_PAYMENT", "live_gateway"))), ReturnView::PaymentProcessing);
+        assert_eq!(checkout_return_view(true, Some(("HOLD_SANDBOX_TEST", "local_sandbox_test"))), ReturnView::SandboxRecorded);
+        assert_eq!(checkout_return_view(false, None), ReturnView::Cancelled);
+        assert_eq!(checkout_return_view(false, Some((PAID_ORDER_STATUS, "live_gateway"))), ReturnView::Cancelled);
     }
 
     #[test]

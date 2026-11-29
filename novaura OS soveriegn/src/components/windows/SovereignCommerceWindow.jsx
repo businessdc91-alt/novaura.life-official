@@ -69,7 +69,6 @@ export default function SovereignCommerceWindow() {
     stripeWebhookSecret: '',
     squareSignatureKey: '',
     squareNotificationUrl: '',
-    paypalWebhookToken: '',
   });
   const [tunnelGatewayCreds, setTunnelGatewayCreds] = useState({
     stripeSecretKey: '',
@@ -449,7 +448,7 @@ export default function SovereignCommerceWindow() {
             <span className="text-[10px] text-slate-400">
               {activeStore
                 ? `${activeStore.name} • /${activeStore.slug}/storefront/merchandise • ${activeStore.meshDomain}`
-                : 'AI Dropshipping, Multi-Rail Checkout (Square / Stripe / PayPal + Cash App Pay + Venmo) & Cheapest TLD Hosting'}
+                : 'AI Dropshipping, Multi-Rail Checkout (Square / Stripe + Apple Pay, Google Pay & Cash App Pay) & Cheapest TLD Hosting'}
             </span>
           </div>
         </div>

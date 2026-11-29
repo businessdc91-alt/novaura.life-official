@@ -23,6 +23,7 @@ use rules::{
     ChunkDecodeState, MarkPaidDecision, TunnelMode, TunnelRoute, WebhookEventAction,
     WebhookOrderRef, COMMERCE_STOREFRONT_CSP, MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES,
     MAX_STORED_EVENTS, MAX_STORE_HTML_BYTES, PAID_ORDER_STATUS, choose_order_to_evict,
+    checkout_return_view, is_live_checkout_rail, ReturnView,
     conn_admission, rate_limit_client_key, ConnAdmission, OrderSlotView, RateLimiter,
     CHECKOUT_RATE_BURST, CHECKOUT_RATE_PER_MINUTE, CONFIRM_RATE_BURST, CONFIRM_RATE_PER_MINUTE,
     HEADER_READ_TIMEOUT_SECS, MAX_CONNS_PER_IP, MAX_PENDING_SANDBOX_ORDERS, RATE_LIMIT_MAX_CLIENTS,
@@ -122,8 +123,6 @@ pub struct TunnelWebhookSecrets {
     pub square_signature_key: String,
     #[serde(default)]
     pub square_notification_url: String,
-    #[serde(default)]
-    pub paypal_webhook_token: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -669,7 +668,6 @@ fn build_status_snapshot() -> TunnelStatusResponse {
     if !base_origin.is_empty() {
         webhook_urls.insert("stripe".into(), format!("{base_origin}/api/webhooks/stripe"));
         webhook_urls.insert("square".into(), format!("{base_origin}/api/webhooks/square"));
-        webhook_urls.insert("paypal".into(), format!("{base_origin}/api/webhooks/paypal"));
     }
 
     TunnelStatusResponse {
@@ -715,7 +713,6 @@ fn validate_store_input_precheck(input: &TunnelStoreInput) -> Result<String, Str
         secrets.stripe_webhook_secret.as_str(),
         secrets.square_signature_key.as_str(),
         secrets.square_notification_url.as_str(),
-        secrets.paypal_webhook_token.as_str(),
         creds.stripe_secret_key.as_str(),
         creds.stripe_connect_account_id.as_str(),
         creds.square_access_token.as_str(),
@@ -757,11 +754,6 @@ fn validate_and_insert_store(data: &mut RuntimeData, input: TunnelStoreInput) ->
             square_notification_url: pick_secret(
                 input.webhook_secrets.square_notification_url,
                 &prev.webhook_secrets.square_notification_url,
-                clear,
-            ),
-            paypal_webhook_token: pick_secret(
-                input.webhook_secrets.paypal_webhook_token,
-                &prev.webhook_secrets.paypal_webhook_token,
                 clear,
             ),
         };
@@ -866,6 +858,10 @@ pub fn shutdown() {
         data.port = 0;
         data.public_url.clear();
         data.tunnel_error.clear();
+        // M4: a later start must not keep serving stores (or holding gateway keys) published
+        // before Stop. Orders stay, so paid orders that have not synced yet are never lost.
+        data.stores.clear();
+        data.active_slug.clear();
     }
 }
 
@@ -1030,9 +1026,11 @@ fn try_live_gateway_checkout(
     gateway_creds: &TunnelGatewayCredentials,
     order: &IncomingOrderRecord,
     origin: &str,
+    order_token: &str,
 ) -> Result<Option<GatewaySession>, String> {
-    let success_url = format!("{origin}/checkout/success?order={}", order.id);
-    let cancel_url = format!("{origin}/checkout/cancel?order={}", order.id);
+    // M3: the return pages carry the order's HMAC token so they can show its real status.
+    let success_url = format!("{origin}/checkout/success?order={}&token={order_token}", order.id);
+    let cancel_url = format!("{origin}/checkout/cancel?order={}&token={order_token}", order.id);
 
     if order.rail == "stripe" && !gateway_creds.stripe_secret_key.trim().is_empty() {
         let mut form_parts = vec![
@@ -1227,7 +1225,7 @@ document.getElementById('confirm-btn').onclick = async () => {{
     }});
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Confirmation failed');
-    window.location.href = '/checkout/success?order=' + encodeURIComponent('{}');
+    window.location.href = '/checkout/success?order=' + encodeURIComponent('{}') + '&token=' + encodeURIComponent('{}');
   }} catch (e) {{
     btn.disabled = false; btn.textContent = 'Confirm Sandbox Test Order (No Card Charged)';
     msg.textContent = e.message || 'Could not confirm order.';
@@ -1238,9 +1236,10 @@ document.getElementById('confirm-btn').onclick = async () => {{
             escape_html_text(&order.id),
             escape_html_text(token),
             escape_html_text(&order.id),
+            escape_html_text(token),
         )
     } else {
-        "<div class=\"note\">Live payment gateway keys (Stripe / Square / PayPal) are not yet configured for this store. Add your merchant rail credentials in Sovereign Commerce Studio &rarr; Payments &amp; Orders to accept live charges.</div>".to_string()
+        "<div class=\"note\">Live payment gateway keys (Stripe / Square) are not yet configured for this store. Add your merchant rail credentials in Sovereign Commerce Studio &rarr; Payments &amp; Orders to accept live charges.</div>".to_string()
     };
 
     format!(
@@ -1282,18 +1281,38 @@ body{{font-family:system-ui,sans-serif;background:#020617;color:#f8fafc;margin:0
     )
 }
 
-fn render_checkout_return_page(paid: bool, order_id: &str) -> String {
-    let heading = if paid {
-        "Order Received & Synced"
-    } else {
-        "Checkout Cancelled"
+fn render_checkout_return_page(view: ReturnView, order_id: &str) -> String {
+    // M3: only a real order whose token checked out gets a status; anything else is neutral and
+    // echoes no id.
+    let (heading, subtitle, accent) = match view {
+        ReturnView::PaymentConfirmed => (
+            "Payment confirmed — order received",
+            "Thank you. The store has your paid order and will email shipping updates.",
+            "#10b981",
+        ),
+        ReturnView::PaymentProcessing => (
+            "Payment processing",
+            "The payment provider has not confirmed this payment yet. You will get an email from the store once it does. Nothing more to do here.",
+            "#f59e0b",
+        ),
+        ReturnView::SandboxRecorded => (
+            "Sandbox test order recorded",
+            "This was a test checkout: no card was charged, no payment was taken and nothing will ship.",
+            "#94a3b8",
+        ),
+        ReturnView::Cancelled => (
+            "Checkout cancelled",
+            "You left checkout before paying. You can return to the store whenever you are ready.",
+            "#f59e0b",
+        ),
+        ReturnView::Unverified => (
+            "Checkout status unavailable",
+            "We could not confirm an order from this link. If you paid, the store will email your confirmation.",
+            "#94a3b8",
+        ),
     };
-    let subtitle = if paid {
-        "Your order has been securely recorded by Sovereign Commerce Studio. Payment settlement & tracking notifications will follow via email."
-    } else {
-        "No payment was charged. You may return to the storefront whenever you are ready."
-    };
-    let accent = if paid { "#10b981" } else { "#f59e0b" };
+    let show_id = matches!(view, ReturnView::PaymentConfirmed | ReturnView::PaymentProcessing | ReturnView::SandboxRecorded);
+    let order_id = if show_id { order_id } else { "" };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -1649,8 +1668,9 @@ async fn handle_client_connection(
                 .and_then(|v| v.as_str())
                 .unwrap_or("square")
                 .to_ascii_lowercase();
-            if !matches!(rail.as_str(), "square" | "stripe" | "paypal") {
-                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Unsupported payment rail.\"}", NO_EXTRA_HEADERS).await;
+            // M1: PayPal is not a live rail until it is really implemented.
+            if !is_live_checkout_rail(rail.as_str()) {
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", b"{\"error\":\"Unsupported payment rail. Choose Square or Stripe.\"}", NO_EXTRA_HEADERS).await;
                 return;
             }
             let mut shipping: ShippingAddress = parsed
@@ -1860,8 +1880,9 @@ async fn handle_client_connection(
                     return;
                 };
                 let order_for_gw = order.clone();
+                let token_for_gw = token.clone();
                 tokio::task::spawn_blocking(move || {
-                    try_live_gateway_checkout(&store_slug, &gateway_creds, &order_for_gw, &origin)
+                    try_live_gateway_checkout(&store_slug, &gateway_creds, &order_for_gw, &origin, &token_for_gw)
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("Payment gateway task failed: {e}")))
@@ -1996,8 +2017,25 @@ async fn handle_client_connection(
                 }
             }
         }
-        TunnelRoute::CheckoutReturn { paid, order_id } => {
-            let html = render_checkout_return_page(paid, &order_id);
+        TunnelRoute::CheckoutReturn { paid, order_id, token } => {
+            let (view, shown_id) = {
+                let g = data.read().unwrap_or_else(|e| e.into_inner());
+                let verified = if order_id.is_empty() || token.is_empty() {
+                    None
+                } else {
+                    let expected = order_hmac_token(&g.session_secret, &order_id);
+                    if constant_time_eq(expected.as_bytes(), token.as_bytes()) {
+                        g.orders.iter().find(|o| o.id == order_id)
+                    } else {
+                        None
+                    }
+                };
+                (
+                    checkout_return_view(paid, verified.map(|o| (o.status.as_str(), o.payment_mode.as_str()))),
+                    verified.map(|o| o.id.clone()).unwrap_or_default(),
+                )
+            };
+            let html = render_checkout_return_page(view, &shown_id);
             let extra = [("Content-Security-Policy", COMMERCE_STOREFRONT_CSP)];
             write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", html.as_bytes(), &extra).await;
         }
@@ -2035,16 +2073,6 @@ async fn handle_client_connection(
                                 format!("http://127.0.0.1:{}/api/webhooks/square", g.port)
                             };
                             verify_square_signature_bytes(&secrets.square_signature_key, &url, &body_bytes, sig)
-                        }
-                        "paypal" => {
-                            let tok = head.headers.get("x-novaura-paypal-token").map(String::as_str).unwrap_or("");
-                            if !secrets.paypal_webhook_token.trim().is_empty()
-                                && constant_time_eq(secrets.paypal_webhook_token.trim().as_bytes(), tok.as_bytes())
-                            {
-                                Ok(())
-                            } else {
-                                Err("PayPal webhook verification token missing or invalid.".into())
-                            }
                         }
                         _ => Err("Unknown webhook rail.".into()),
                     };

@@ -31,9 +31,15 @@ const ALLOWED_PAYMENT_HOSTS: &[&str] = &[
     "api.stripe.com",
     "connect.squareup.com",
     "connect.squareupsandbox.com",
-    "api-m.paypal.com",
-    "api-m.sandbox.paypal.com",
 ];
+
+/// Rails a buyer can pay with at live checkout. M1: PayPal (and Venmo through it) stays out until
+/// PayPal checkout, capture and verified webhooks are really implemented.
+pub const LIVE_CHECKOUT_RAILS: &[&str] = &["square", "stripe"];
+
+pub fn is_live_checkout_rail(rail: &str) -> bool {
+    LIVE_CHECKOUT_RAILS.contains(&rail)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelMode {
@@ -50,7 +56,7 @@ pub enum TunnelRoute {
     CheckoutCreate { slug: String },
     CheckoutReview { order_id: String, token: String },
     CheckoutConfirmLocal { slug: String },
-    CheckoutReturn { paid: bool, order_id: String },
+    CheckoutReturn { paid: bool, order_id: String, token: String },
     Webhook { rail: String },
     OptionsPreflight,
     NotFound,
@@ -585,24 +591,19 @@ pub fn classify_tunnel_route(
                 TunnelRoute::NotFound
             }
         }
-        ("GET", ["checkout", "success"]) => {
+        ("GET", ["checkout", kind @ ("success" | "cancel")]) => {
             let params = parse_query_params(query);
             let order_id = params.get("order").cloned().unwrap_or_default();
+            let token = params.get("token").cloned().unwrap_or_default();
+            let token_ok = (16..=128).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric());
             TunnelRoute::CheckoutReturn {
-                paid: true,
+                paid: *kind == "success",
                 order_id: if is_safe_id(&order_id) { order_id } else { String::new() },
+                token: if token_ok { token } else { String::new() },
             }
         }
-        ("GET", ["checkout", "cancel"]) => {
-            let params = parse_query_params(query);
-            let order_id = params.get("order").cloned().unwrap_or_default();
-            TunnelRoute::CheckoutReturn {
-                paid: false,
-                order_id: if is_safe_id(&order_id) { order_id } else { String::new() },
-            }
-        }
-        ("POST", ["api", "webhooks", rail])
-            if matches!(*rail, "stripe" | "square" | "paypal") =>
+        // M1: no PayPal webhook route (it relied on a made-up token header PayPal never sends).
+        ("POST", ["api", "webhooks", rail]) if matches!(*rail, "stripe" | "square") =>
         {
             TunnelRoute::Webhook {
                 rail: (*rail).to_string(),
@@ -996,19 +997,7 @@ pub fn verify_square_signature(
     verify_square_signature_bytes(signature_key, notification_url, raw_body.as_bytes(), sig_header_b64)
 }
 
-fn parse_usd_decimal_to_cents(raw: &str) -> Option<i64> {
-    let clean = raw.trim();
-    if clean.is_empty() || clean.starts_with('-') {
-        return None;
-    }
-    let val = clean.parse::<f64>().ok()?;
-    if !val.is_finite() || val < 0.0 || val > 10_000_000.0 {
-        return None;
-    }
-    Some((val * 100.0).round() as i64)
-}
-
-/// Enforce the strict paid-event allowlist across Stripe and Square webhooks.
+/// Enforce the strict paid-event allowlist across Stripe and Square webhooks (PayPal: M1, refused).
 /// Non-paid events (`expired`, `payment_failed`, `refunded`, `dispute`, unpaid sessions, pending Square payments)
 /// return `Ok(WebhookEventAction::Ignore)` and must NEVER mark an order paid.
 ///
@@ -1103,43 +1092,6 @@ pub fn classify_webhook_event(rail: &str, evt: &serde_json::Value) -> Result<Web
                 event_id,
                 matched_order_id,
                 gateway_ref,
-                amount_cents,
-            })
-        }
-        "paypal" => {
-            let event_id = evt
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let evt_type = evt.get("event_type").and_then(|v| v.as_str()).unwrap_or("");
-
-            if evt_type != "PAYMENT.CAPTURE.COMPLETED" {
-                return Ok(WebhookEventAction::Ignore {
-                    event_id,
-                    reason: format!("Ignored non-capture PayPal event (event_type='{evt_type}')."),
-                });
-            }
-
-            let matched_order_id = evt
-                .pointer("/resource/custom_id")
-                .or_else(|| evt.pointer("/resource/invoice_id"))
-                .or_else(|| evt.pointer("/data/object/client_reference_id"))
-                .or_else(|| evt.get("orderId"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let amount_cents = evt
-                .pointer("/resource/amount/value")
-                .and_then(|v| v.as_str())
-                .and_then(parse_usd_decimal_to_cents);
-
-            Ok(WebhookEventAction::MarkPaid {
-                event_id,
-                matched_order_id,
-                gateway_ref: String::new(),
                 amount_cents,
             })
         }
@@ -1358,6 +1310,30 @@ pub fn conn_admission(in_flight_for_ip: usize, is_loopback: bool) -> ConnAdmissi
         ConnAdmission::Admit
     } else {
         ConnAdmission::Reject
+    }
+}
+
+/// What the `/checkout/success|cancel` page may say (M3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnView {
+    PaymentConfirmed,
+    PaymentProcessing,
+    SandboxRecorded,
+    Cancelled,
+    Unverified,
+}
+
+/// `verified_order` is `Some((status, payment_mode))` only for a stored order whose HMAC token
+/// checked out. Without one the page is neutral: it claims nothing and echoes no id.
+pub fn checkout_return_view(is_success_route: bool, verified_order: Option<(&str, &str)>) -> ReturnView {
+    if !is_success_route {
+        return ReturnView::Cancelled;
+    }
+    match verified_order {
+        None => ReturnView::Unverified,
+        Some((status, _)) if status == PAID_ORDER_STATUS => ReturnView::PaymentConfirmed,
+        Some((status, mode)) if mode == "local_sandbox_test" || status == "HOLD_SANDBOX_TEST" => ReturnView::SandboxRecorded,
+        Some(_) => ReturnView::PaymentProcessing,
     }
 }
 

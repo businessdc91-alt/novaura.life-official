@@ -202,7 +202,6 @@ export default function LiveTunnelPanel({
     stripeWebhookSecret: '',
     squareSignatureKey: '',
     squareNotificationUrl: '',
-    paypalWebhookToken: '',
   });
   const [localGatewayCreds, setLocalGatewayCreds] = useState({
     stripeSecretKey: '',
@@ -593,13 +592,6 @@ export default function LiveTunnelPanel({
               value={gatewayCreds.squareLocationId}
               onChange={(e) => setGatewayCreds((p) => ({ ...p, squareLocationId: e.target.value }))}
               placeholder="Square Location ID"
-              className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg font-mono text-slate-100 select-text"
-            />
-            <input
-              type="password"
-              value={webhookSecrets.paypalWebhookToken}
-              onChange={(e) => setWebhookSecrets((p) => ({ ...p, paypalWebhookToken: e.target.value }))}
-              placeholder="PayPal Webhook Auth Token (X-Novaura-Paypal-Token)"
               className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg font-mono text-slate-100 select-text"
             />
             {envInfo?.runtime === 'browser' && (
