@@ -184,8 +184,8 @@ try {
       const el = document.querySelector('#checkout-form [name="' + name + '"]');
       if (el) el.value = val;
     };
-    set('name', 'Elena Vance');
-    set('email', 'elena.vance@example.com');
+    set('name', 'Mara Quill');
+    set('email', 'mara.quill@example.com');
     set('phone', '512-555-0199');
     set('address1', '100 Sovereign Way');
     set('city', 'Austin');
@@ -207,7 +207,7 @@ try {
       url: location.href,
       orderId: oidMatch ? oidMatch[0] : '',
       hasTotal: txt.includes('$84.97'),
-      hasBuyer: txt.includes('Elena Vance'),
+      hasBuyer: txt.includes('Mara Quill'),
     };
   })()`);
   check(
@@ -308,20 +308,20 @@ try {
   await sleep(300);
   await b.screenshot(join(OUT, 'p3_5_live_pulse_synced.png'));
 
-  // 9. Switch to Payments & Orders tab & verify Elena Vance's verified paid order + 5% split renders live
+  // 9. Switch to Payments & Orders tab & verify Mara Quill's verified paid order + 5% split renders live
   await clickSel('[data-testid="commerce-tab-payments"]');
   await sleep(350);
   const ordersUi = await b.evaluate(`(() => {
     const t = document.body.innerText || '';
     return {
-      hasBuyer: t.includes('Elena Vance'),
+      hasBuyer: t.includes('Mara Quill'),
       hasStatus: t.includes('PAID_READY_TO_FULFILL'),
       hasGross: t.includes('$84.97'),
       hasFeeLabel: t.includes('5% Fee'),
     };
   })()`);
   check(
-    '9. Payments & Orders tab displays Elena Vance verified paid order ($84.97) with 5% net-profit split',
+    '9. Payments & Orders tab displays Mara Quill verified paid order ($84.97) with 5% net-profit split',
     ordersUi.hasBuyer && ordersUi.hasStatus && ordersUi.hasGross && ordersUi.hasFeeLabel,
     JSON.stringify(ordersUi)
   );

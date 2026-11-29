@@ -84,7 +84,7 @@ function patchCommerceDb() {
 
 test('1. QR Encoder scales seamlessly across Versions 1-9 for long Cloudflare Quick Tunnel URLs', () => {
   const shortUrl = 'https://a.trycloudflare.com/s/tcg';
-  const longUrl = 'https://crimson-nebula-orbital-9942.trycloudflare.com/neon-genesis-aether-collectibles/storefront/merchandise?ref=qr_pos_2026';
+  const longUrl = 'https://crimson-nebula-orbital-9942.trycloudflare.com/lumen-harbor-aether-collectibles/storefront/merchandise?ref=qr_pos_2026';
 
   const mShort = encodeQrMatrix(shortUrl);
   const mLong = encodeQrMatrix(longUrl);
@@ -199,9 +199,9 @@ test('4. End-to-End Live HTTP Server: Storefront HTML, Authoritative Pricing, HM
       body: JSON.stringify({
         rail: 'stripe',
         shipping: {
-          name: 'Alex Mercer',
+          name: 'Rowan Hale',
           email: 'alex@example.com',
-          address1: '742 Evergreen Terrace',
+          address1: '18 Birch Row',
           city: 'Austin',
           state: 'TX',
           postalCode: '78701',
