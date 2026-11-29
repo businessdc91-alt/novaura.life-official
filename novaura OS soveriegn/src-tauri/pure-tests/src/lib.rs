@@ -33,6 +33,9 @@ pub mod tor_http_rules;
 #[path = "../../src/tor_cookie_rules.rs"]
 pub mod tor_cookie_rules;
 
+#[path = "../../src/tor_rewrite_rules.rs"]
+pub mod tor_rewrite_rules;
+
 #[path = "../../src/aunlock_devices_rules.rs"]
 pub mod aunlock_devices_rules;
 

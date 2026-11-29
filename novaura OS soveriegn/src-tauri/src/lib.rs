@@ -22,6 +22,7 @@ pub mod tor_url_rules;
 pub mod tor_tls_rules;
 pub mod tor_http_rules;
 pub mod tor_cookie_rules;
+pub mod tor_rewrite_rules;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

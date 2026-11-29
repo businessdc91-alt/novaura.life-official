@@ -24,6 +24,9 @@ webpki-roots = "1"
 tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 flate2 = "1"
 brotli = "9"
+lol_html = "2"
+encoding_rs = "0.8"
+web_atoms = "0.2"
 
 [dev-dependencies]
 # Test certificates for tor_tls_rules. Features pinned to ring, so aws-lc-rs never comes in.

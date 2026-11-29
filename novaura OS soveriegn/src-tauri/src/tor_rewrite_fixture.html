@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Site Example &amp; Friends</title>
+<link rel="stylesheet" href="/css/main.css">
+<link rel="icon" href="favicon.ico">
+<link rel="alternate" type="application/rss+xml" href="https://site.example/feed.xml">
+<link rel="preconnect" href="https://fonts.example">
+<link rel="dns-prefetch" href="//cdn.example">
+<link rel="preload" href="/fonts/body.woff2" as="font" crossorigin>
+<style>@import "print.css"; body { background: url('/img/bg.png') }</style>
+<script src="/js/app.js"></script>
+</head>
+<body background="/img/tile.gif" onload="init()">
+<nav>
+  <a href="/">Home</a>
+  <a href="about.html" target="_blank">About</a>
+  <a href="../up/index.html" ping="/track">Up one level</a>
+  <a href="https://other.example/path?q=1&amp;r=2">Other site</a>
+</nav>
+<main>
+  <img src="/img/logo.png" srcset="/img/logo-2x.png 2x, /img/logo-3x.png 3x" alt="Logo">
+  <picture>
+    <source srcset="/img/hero.webp 1x" type="image/webp">
+    <img src="hero.jpg" alt="Hero">
+  </picture>
+  <video src="/media/clip.mp4" poster="/media/poster.jpg" controls>
+    <source src="/media/clip.webm" type="video/webm">
+    <track src="/media/subs.vtt" kind="subtitles" srclang="en">
+  </video>
+  <audio src="//cdn.example/sound.mp3" controls></audio>
+  <iframe src="/embed/widget.html" title="Widget"></iframe>
+  <form action="/search" method="get" target="results">
+    <input type="search" name="q">
+    <input type="image" src="/img/go.png" alt="Go">
+    <button formaction="/search/advanced">Advanced search</button>
+  </form>
+  <table background="/img/table.png"><tr><td style="background-image: url(/img/cell.png)">Cell</td></tr></table>
+  <object data="/media/movie.swf"></object>
+  <embed src="/media/plugin.swf">
+  <svg width="10" height="10" xmlns:xlink="http://www.w3.org/1999/xlink">
+    <image xlink:href="/img/vector.png" width="10" height="10"/>
+    <a href="/svg-link"><text x="0" y="9">Go</text></a>
+  </svg>
+  <noscript><img src="/img/noscript.png" alt=""></noscript>
+</main>
+</body>
+</html>
