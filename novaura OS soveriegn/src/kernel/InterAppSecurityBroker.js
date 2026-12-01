@@ -328,11 +328,15 @@ export const APP_CAPABILITY_PROFILES = {
     name: 'Cybeni Omni Architecture Studio',
     allowedPublish: [
       'cybeni:*',
+      'agency:*',
+      'scheduler:*',
       'git:commit_request',
       'fs:*',
     ],
     allowedSubscribe: [
       'cybeni:*',
+      'agency:*',
+      'scheduler:*',
       'git:*',
       'theme:changed',
       'window:*',

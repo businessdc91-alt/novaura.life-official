@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Store, Sparkles, Package, Globe, CreditCard, Megaphone, TrendingUp, RefreshCw, Rocket
+  Store, Sparkles, Package, Globe, CreditCard, Megaphone, TrendingUp, RefreshCw, Rocket, QrCode, Radio
 } from 'lucide-react';
 import { useKernel } from '../../kernel/useKernel.js';
 import {
@@ -21,12 +21,21 @@ import {
   processOrderThroughGuardrails,
   refundStoreOrder,
 } from '../../services/commerce/commerceStoreService.js';
+import {
+  getTunnelPreferences,
+  startCommerceTunnel,
+  stopCommerceTunnel,
+  syncStoreToRunningTunnel,
+  getCommerceTunnelStatus,
+  syncIncomingTunnelOrders,
+} from '../../services/commerce/tunnelService.js';
 import StoreArchitectTab from './commerce/StoreArchitectTab.jsx';
 import CatalogSuppliersTab from './commerce/CatalogSuppliersTab.jsx';
 import DomainsHostingTab from './commerce/DomainsHostingTab.jsx';
 import PaymentsFulfillmentTab from './commerce/PaymentsFulfillmentTab.jsx';
 import AdStudioTab from './commerce/AdStudioTab.jsx';
 import ProfitLedgerTab from './commerce/ProfitLedgerTab.jsx';
+import { MobileQrModal } from './commerce/LiveTunnelPanel.jsx';
 
 const TABS = [
   { id: 'architect', label: 'AI Store Architect', icon: Sparkles },
@@ -48,6 +57,56 @@ export default function SovereignCommerceWindow() {
   const [campaigns, setCampaigns] = useState([]);
   const [railSettings, setRailSettings] = useState(() => getPaymentRailSettings());
   const [loading, setLoading] = useState(false);
+  const [tunnelStatus, setTunnelStatus] = useState(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [tunnelError, setTunnelError] = useState('');
+  const [showQrModal, setShowQrModal] = useState(false);
+
+  // P3-C4: Lift tunnel secrets & credentials into SovereignCommerceWindow so tab switches NEVER wipe them
+  const [tunnelNamedToken, setTunnelNamedToken] = useState('');
+  const [tunnelAdminToken, setTunnelAdminToken] = useState('');
+  const [tunnelWebhookSecrets, setTunnelWebhookSecrets] = useState({
+    stripeWebhookSecret: '',
+    squareSignatureKey: '',
+    squareNotificationUrl: '',
+    paypalWebhookToken: '',
+  });
+  const [tunnelGatewayCreds, setTunnelGatewayCreds] = useState({
+    stripeSecretKey: '',
+    stripeConnectAccountId: '',
+    squareAccessToken: '',
+    squareLocationId: '',
+    squareSandbox: true,
+  });
+
+  const pulseInFlightRef = useRef(false);
+  const syncDebounceTimerRef = useRef(null);
+  const syncSeqRef = useRef(0);
+  const tunnelOptsRef = useRef({
+    allowLocalTestCheckout: getTunnelPreferences().allowLocalTestCheckout ?? true,
+    webhookSecrets: {},
+    gatewayCreds: {},
+    companionUrl: getTunnelPreferences().companionUrl || '',
+    adminToken: '',
+  });
+
+  useEffect(() => {
+    tunnelOptsRef.current = {
+      ...tunnelOptsRef.current,
+      webhookSecrets: tunnelWebhookSecrets,
+      gatewayCreds: tunnelGatewayCreds,
+      adminToken: tunnelAdminToken,
+    };
+  }, [tunnelWebhookSecrets, tunnelGatewayCreds, tunnelAdminToken]);
+
+  useEffect(() => {
+    return () => {
+      if (syncDebounceTimerRef.current) {
+        clearTimeout(syncDebounceTimerRef.current);
+        syncDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const activeStore = stores.find(s => s.id === selectedStoreId) || stores[0] || null;
   const resolvedStoreId = activeStore?.id || '';
@@ -102,6 +161,52 @@ export default function SovereignCommerceWindow() {
     };
   }, [selectedStoreId]);
 
+  // P3-H6: Hydrate live tunnel status on mount so closing & reopening Commerce Studio never shows stale OFFLINE
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const prefs = getTunnelPreferences();
+        const st = await getCommerceTunnelStatus({
+          companionUrl: prefs.companionUrl || '',
+          adminToken: tunnelOptsRef.current.adminToken || '',
+        });
+        if (!cancelled && st?.running) {
+          setTunnelStatus(st);
+        }
+      } catch {
+        // Companion server offline or auth required on initial mount — remain cleanly offline
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const scheduleDebouncedHotSync = useCallback((targetStore) => {
+    if (!targetStore) return;
+    if (syncDebounceTimerRef.current) {
+      clearTimeout(syncDebounceTimerRef.current);
+    }
+    const seq = ++syncSeqRef.current;
+    syncDebounceTimerRef.current = setTimeout(async () => {
+      syncDebounceTimerRef.current = null;
+      try {
+        const freshProds = await listStoreProducts(targetStore.id);
+        const st = await syncStoreToRunningTunnel({
+          store: targetStore,
+          products: freshProds,
+          ...tunnelOptsRef.current,
+        });
+        if (st && seq === syncSeqRef.current) {
+          setTunnelStatus(st);
+        }
+      } catch {
+        // Non-fatal background sync error
+      }
+    }, 350);
+  }, []);
+
   const handleSelectStore = (id) => {
     setSelectedStoreId(id);
   };
@@ -114,6 +219,19 @@ export default function SovereignCommerceWindow() {
   };
 
   const handleDeleteStore = async (storeId) => {
+    const doomed = stores.find((s) => s.id === storeId);
+    // P3-H5: Stop the live tunnel cleanly if the currently published storefront is deleted
+    if (
+      tunnelStatus?.running &&
+      (tunnelStatus.activeStoreId === storeId || (doomed?.slug && tunnelStatus.activeSlug === doomed.slug))
+    ) {
+      try {
+        const stopped = await stopCommerceTunnel(tunnelOptsRef.current);
+        setTunnelStatus(stopped);
+      } catch {
+        // Best effort teardown before deleting Dexie rows
+      }
+    }
     await deleteStore(storeId);
     const nextId = selectedStoreId === storeId ? '' : selectedStoreId;
     setSelectedStoreId(nextId);
@@ -135,16 +253,144 @@ export default function SovereignCommerceWindow() {
   const handleUpdateStore = async (updated) => {
     const saved = await saveStore(updated);
     setStores(prev => prev.map(s => (s.id === saved.id ? saved : s)));
+    // Only auto-hot-sync when editing the store currently published on the live tunnel (debounced 350ms)
+    if (
+      tunnelStatus?.running &&
+      (!tunnelStatus.activeStoreId || tunnelStatus.activeStoreId === saved.id)
+    ) {
+      scheduleDebouncedHotSync(saved);
+    }
   };
 
   const handleSaveProduct = async (prod) => {
     await saveProduct(prod);
     await reloadAll(resolvedStoreId);
+    if (
+      tunnelStatus?.running &&
+      activeStore &&
+      (!tunnelStatus.activeStoreId || tunnelStatus.activeStoreId === activeStore.id)
+    ) {
+      scheduleDebouncedHotSync(activeStore);
+    }
   };
 
   const handleDeleteProduct = async (productId) => {
     await deleteProduct(productId);
     await reloadAll(resolvedStoreId);
+    if (
+      tunnelStatus?.running &&
+      activeStore &&
+      (!tunnelStatus.activeStoreId || tunnelStatus.activeStoreId === activeStore.id)
+    ) {
+      scheduleDebouncedHotSync(activeStore);
+    }
+  };
+
+  const handleRefreshPulse = useCallback(async (opts = {}) => {
+    // P3-C3: Strict in-flight poll lock prevents concurrent 2.5s polls from racing order ingestion
+    if (pulseInFlightRef.current) return;
+    pulseInFlightRef.current = true;
+    const merged = { ...tunnelOptsRef.current, ...opts };
+    try {
+      const st = await getCommerceTunnelStatus({
+        companionUrl: merged.companionUrl,
+        adminToken: merged.adminToken,
+      });
+      setTunnelStatus(st);
+      if (st?.running && Array.isArray(st.pendingOrders) && st.pendingOrders.length > 0) {
+        // P3-H5: Sync pending orders across ALL stores in Dexie (never drop Store A orders while viewing Store B)
+        const allDexieStores = await listStores();
+        const res = await syncIncomingTunnelOrders({
+          store: activeStore,
+          stores: allDexieStores,
+          pendingOrders: st.pendingOrders,
+          companionUrl: merged.companionUrl,
+          adminToken: merged.adminToken,
+        });
+        if (res.syncedCount > 0) {
+          await reloadAll(activeStore?.id || null);
+          const refreshed = await getCommerceTunnelStatus({
+            companionUrl: merged.companionUrl,
+            adminToken: merged.adminToken,
+          });
+          setTunnelStatus(refreshed);
+        }
+      }
+    } catch {
+      // Non-fatal pulse poll error
+    } finally {
+      pulseInFlightRef.current = false;
+    }
+  }, [activeStore, reloadAll]);
+
+  // Poll live tunnel pulse & stream incoming orders into Dexie every 2.5s while live
+  useEffect(() => {
+    if (!tunnelStatus?.running) return undefined;
+    const id = setInterval(() => {
+      handleRefreshPulse();
+    }, 2500);
+    return () => clearInterval(id);
+  }, [tunnelStatus?.running, handleRefreshPulse]);
+
+  const handleStartTunnel = async (opts) => {
+    if (!activeStore) return;
+    setTunnelBusy(true);
+    setTunnelError('');
+    tunnelOptsRef.current = {
+      allowLocalTestCheckout: opts.allowLocalTestCheckout,
+      webhookSecrets: opts.webhookSecrets || tunnelWebhookSecrets,
+      gatewayCreds: opts.gatewayCreds || tunnelGatewayCreds,
+      companionUrl: opts.companionUrl || '',
+      adminToken: opts.adminToken ?? tunnelAdminToken,
+    };
+    try {
+      const freshProds = await listStoreProducts(activeStore.id);
+      const st = await startCommerceTunnel({
+        store: activeStore,
+        products: freshProds,
+        ...opts,
+      });
+      setTunnelStatus(st);
+      setRailSettings(getPaymentRailSettings());
+    } catch (err) {
+      setTunnelError(err?.message || 'Failed to launch live storefront tunnel.');
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStopTunnel = async (opts = {}) => {
+    setTunnelBusy(true);
+    setTunnelError('');
+    try {
+      const st = await stopCommerceTunnel({ ...tunnelOptsRef.current, ...opts });
+      setTunnelStatus(st);
+    } catch (err) {
+      setTunnelError(err?.message || 'Could not stop tunnel cleanly.');
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleSyncTunnelStore = async (opts = {}) => {
+    if (!activeStore) return;
+    setTunnelBusy(true);
+    setTunnelError('');
+    const seq = ++syncSeqRef.current;
+    tunnelOptsRef.current = { ...tunnelOptsRef.current, ...opts };
+    try {
+      const freshProds = await listStoreProducts(activeStore.id);
+      const st = await syncStoreToRunningTunnel({
+        store: activeStore,
+        products: freshProds,
+        ...tunnelOptsRef.current,
+      });
+      if (st && seq === syncSeqRef.current) setTunnelStatus(st);
+    } catch (err) {
+      setTunnelError(err?.message || 'Failed to hot-sync storefront.');
+    } finally {
+      setTunnelBusy(false);
+    }
   };
 
   const handleSaveRailSettings = (patch) => {
@@ -154,11 +400,17 @@ export default function SovereignCommerceWindow() {
 
   const handleReleaseOrder = async (order) => {
     if (!activeStore) return;
+    // P3-H8: Preserve original externalPaymentId for audit & idempotency trail while explicitly approving held release
     await processOrderThroughGuardrails({
       store: activeStore,
-      order: { ...order, externalPaymentId: '' },
+      order: {
+        ...order,
+        confirmedVia: 'operator_manual_verified',
+        settlementStatus: 'settled',
+      },
       settlementStatus: 'settled',
       autoSubmitSupplier: true,
+      allowHeldReeval: true,
     });
     await reloadAll(resolvedStoreId);
   };
@@ -223,6 +475,18 @@ export default function SovereignCommerceWindow() {
               ))}
             </select>
           )}
+          {tunnelStatus?.running && (
+            <button
+              type="button"
+              data-testid="header-mobile-qr-btn"
+              onClick={() => setShowQrModal(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 text-xs text-emerald-200 font-bold rounded-lg border border-emerald-400/40 cursor-pointer"
+            >
+              <Radio className="w-3 h-3 animate-pulse text-emerald-300" />
+              <QrCode className="w-3.5 h-3.5" />
+              <span>Live QR</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('novaura-open-window', { detail: { appId: 'venture_studio', toggle: false } }))}
@@ -252,6 +516,7 @@ export default function SovereignCommerceWindow() {
             <button
               key={tab.id}
               type="button"
+              data-testid={`commerce-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                 isActive
@@ -299,6 +564,22 @@ export default function SovereignCommerceWindow() {
             railSettings={railSettings}
             onSaveRailSettings={handleSaveRailSettings}
             onUpdateStore={handleUpdateStore}
+            tunnelStatus={tunnelStatus}
+            tunnelBusy={tunnelBusy}
+            tunnelError={tunnelError}
+            onStartTunnel={handleStartTunnel}
+            onStopTunnel={handleStopTunnel}
+            onSyncTunnelStore={handleSyncTunnelStore}
+            onOpenQrModal={() => setShowQrModal(true)}
+            onRefreshPulse={handleRefreshPulse}
+            tunnelNamedToken={tunnelNamedToken}
+            onTunnelNamedTokenChange={setTunnelNamedToken}
+            tunnelAdminToken={tunnelAdminToken}
+            onTunnelAdminTokenChange={setTunnelAdminToken}
+            tunnelWebhookSecrets={tunnelWebhookSecrets}
+            onTunnelWebhookSecretsChange={setTunnelWebhookSecrets}
+            tunnelGatewayCreds={tunnelGatewayCreds}
+            onTunnelGatewayCredsChange={setTunnelGatewayCreds}
           />
         )}
 
@@ -333,6 +614,13 @@ export default function SovereignCommerceWindow() {
           />
         )}
       </div>
+
+      <MobileQrModal
+        open={showQrModal}
+        onClose={() => setShowQrModal(false)}
+        store={activeStore}
+        tunnelStatus={tunnelStatus}
+      />
     </div>
   );
 }

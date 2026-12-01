@@ -10,6 +10,7 @@ import { discoverLocalModels, describeModelRef, runLocalChat } from '../localMod
 import { listRemoteModels, callRemoteModel } from '../inferenceExchange.js';
 import { kernel } from '../../kernel/NovaKernel.js';
 import { PROVIDERS, modelSetting } from '../cloudProviders.js';
+import { getSecurityPolicy } from '../security/complianceService.js';
 
 export const CLOUD_PROVIDERS = PROVIDERS;
 
@@ -45,6 +46,9 @@ export async function listCybeniModels() {
         loaded: runtime.loaded.includes(ref),
       });
     }
+  }
+  if (getSecurityPolicy().airGappedAiOnly) {
+    return out;
   }
   for (const r of await listRemoteModels().catch(() => [])) {
     out.push({ key: `exchange|${r.keyId}|${r.ref}`, label: r.label, group: 'Inference Exchange' });
@@ -128,6 +132,9 @@ export async function runModel(
   if (k.startsWith('local|')) {
     // runLocalChat streams to onToken itself.
     return runLocalChat(k.slice(6), preparedMessages, opts);
+  }
+  if (getSecurityPolicy().airGappedAiOnly && (k.startsWith('exchange|') || k.startsWith('cloud|'))) {
+    throw new Error('Non-local AI egress is blocked: Strict Air-Gapped Local-Only AI mode is active. Disable Air-Gap Lock in Settings → Security & SOC 2 or use a local model.');
   }
   if (k.startsWith('exchange|')) {
     const [, keyId, ...rest] = k.split('|');

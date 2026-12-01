@@ -154,6 +154,54 @@ export function checkBalancedDelimiters(code) {
   return { ok: true };
 }
 
+function normalizeNativePath(p) {
+  const parts = [];
+  for (const seg of String(p || '').replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+function stripNativeCommentsAndRawStringsPreserveLines(code) {
+  const src = String(code || '');
+  const out = new Array(src.length);
+  let i = 0;
+  const blank = (pos, ch) => { out[pos] = ch === '\n' ? '\n' : ' '; };
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') { out[i] = ' '; i++; }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out[i] = ' '; out[i + 1] = ' '; i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) { blank(i, src[i]); i++; }
+      if (i < src.length) { out[i] = ' '; i++; }
+      if (i < src.length) { out[i] = ' '; i++; }
+      continue;
+    }
+    if (ch === 'R' && next === '"') {
+      const openParen = src.indexOf('(', i + 2);
+      if (openParen > i + 1 && openParen - (i + 2) <= 16) {
+        const delim = src.slice(i + 2, openParen);
+        const endMarker = `)${delim}"`;
+        const closePos = src.indexOf(endMarker, openParen + 1);
+        if (closePos !== -1) {
+          const end = closePos + endMarker.length;
+          while (i < end) { blank(i, src[i]); i++; }
+          continue;
+        }
+      }
+    }
+    out[i] = ch;
+    i++;
+  }
+  return out.join('');
+}
+
 function stripCommentsAndStringsForScan(code) {
   return String(code || '')
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
@@ -168,33 +216,44 @@ function stripCommentsAndStringsForScan(code) {
 export function nativeStaticCheck(rawFiles) {
   const files = Array.isArray(rawFiles) ? rawFiles : [];
   const issues = [];
-  const fileSet = new Set(files.map(f => String(f?.path || '').replace(/^\/+/, '').replace(/\\/g, '/')));
+  const fileSet = new Set(files.map(f => normalizeNativePath(f?.path || '')).filter(Boolean));
 
   const cppSources = files.filter(f => CPP_SRC_RE.test(String(f?.path || '')));
   const csharpSources = files.filter(f => CSHARP_EXT_RE.test(String(f?.path || '')));
 
   for (const f of files) {
-    const path = String(f?.path || '');
+    const path = normalizeNativePath(f?.path || '');
     const content = String(f?.content ?? '');
     if (!DELIM_CHECK_RE.test(path)) continue;
 
     const bal = checkBalancedDelimiters(content);
     if (!bal.ok) {
-      issues.push({ type: 'native-syntax', path, message: `${path}: ${bal.error}` });
+      issues.push({ type: 'native-syntax', path, line: bal.line || 1, column: 1, code: 'CY-NATIVE-SYNTAX', message: `${path}: ${bal.error}` });
     }
 
     if (CPP_EXT_RE.test(path)) {
       const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
-      const incRe = /^\s*#\s*include\s*"([^"]+)"/gm;
+      const scanSrc = stripNativeCommentsAndRawStringsPreserveLines(content);
+      const incRe = /^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"/gm;
       let m;
-      while ((m = incRe.exec(content)) !== null) {
-        const header = m[1].replace(/^\.\//, '');
-        const relCandidate = dir ? `${dir}/${header}` : header;
-        if (!fileSet.has(header) && !fileSet.has(relCandidate) && !fileSet.has(`include/${header}`) && !fileSet.has(`src/${header}`)) {
+      while ((m = incRe.exec(scanSrc)) !== null) {
+        const rawSpec = m[1];
+        const candidates = [
+          normalizeNativePath(dir ? `${dir}/${rawSpec}` : rawSpec),
+          normalizeNativePath(rawSpec),
+          normalizeNativePath(`include/${rawSpec}`),
+          normalizeNativePath(`src/${rawSpec}`),
+        ].filter(Boolean);
+        if (!candidates.some(c => fileSet.has(c))) {
+          const line = scanSrc.slice(0, m.index).split('\n').length;
           issues.push({
             type: 'native-missing-include',
             path,
-            message: `${path} includes "${m[1]}", which does not exist in the project.`,
+            line,
+            column: 1,
+            spec: rawSpec,
+            code: 'CY-NATIVE-INCLUDE',
+            message: `${path} includes "${rawSpec}", which does not exist in the project.`,
           });
         }
       }

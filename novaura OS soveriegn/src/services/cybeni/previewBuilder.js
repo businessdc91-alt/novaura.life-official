@@ -87,13 +87,33 @@ function moduleSpecifierFor(target) {
   return `@cy/${target}`;
 }
 
+function lineColAt(text, offset) {
+  const upTo = text.slice(0, Math.max(0, offset));
+  const lastNl = upTo.lastIndexOf('\n');
+  if (lastNl === -1) return { line: 1, column: offset + 1 };
+  let line = 1;
+  for (let i = 0; i <= lastNl; i++) {
+    if (upTo.charCodeAt(i) === 10) line++;
+  }
+  return { line, column: offset - lastNl };
+}
+
 function rewriteImports(path, code, fileSet, issues, bare) {
-  const fix = (spec) => {
+  const fix = (spec, specOffset) => {
     if (isUrl(spec)) return spec;
     if (isRelative(spec)) {
       const target = resolveImport(path, spec, fileSet);
       if (!target) {
-        issues.push({ type: 'missing-import', path, message: `${path} imports "${spec}", but no such file exists in the project.` });
+        const { line, column } = lineColAt(code, specOffset);
+        issues.push({
+          type: 'missing-import',
+          path,
+          message: `${path} imports "${spec}", but no such file exists in the project.`,
+          line,
+          column,
+          spec,
+          code: 'CY-IMPORT',
+        });
         return spec;
       }
       return moduleSpecifierFor(target);
@@ -103,8 +123,14 @@ function rewriteImports(path, code, fileSet, issues, bare) {
     return spec;
   };
   return code
-    .replace(STATIC_IMPORT_RE, (m, kw, mid, q, spec) => `${kw}${mid}${q}${fix(spec)}${q}`)
-    .replace(DYNAMIC_IMPORT_RE, (m, q, spec) => `import(${q}${fix(spec)}${q})`);
+    .replace(STATIC_IMPORT_RE, (m, kw, mid, q, spec, offset) => {
+      const specOffset = offset + kw.length + mid.length + q.length;
+      return `${kw}${mid}${q}${fix(spec, specOffset)}${q}`;
+    })
+    .replace(DYNAMIC_IMPORT_RE, (m, q, spec, offset) => {
+      const specOffset = offset + m.lastIndexOf(q + spec + q) + q.length;
+      return `import(${q}${fix(spec, specOffset)}${q})`;
+    });
 }
 
 function transpile(path, code, issues, { jsxRuntime = 'automatic' } = {}) {
@@ -114,7 +140,14 @@ function transpile(path, code, issues, { jsxRuntime = 'automatic' } = {}) {
     return transform(code, { transforms, jsxRuntime, production: true, filePath: path }).code;
   } catch (err) {
     const loc = err.loc ? ` (line ${err.loc.line}, column ${err.loc.column + 1})` : '';
-    issues.push({ type: 'syntax', path, message: `Syntax error in ${path}${loc}: ${String(err.message).split('\n')[0]}` });
+    issues.push({
+      type: 'syntax',
+      path,
+      message: `Syntax error in ${path}${loc}: ${String(err.message).split('\n')[0]}`,
+      line: err.loc?.line || 1,
+      column: err.loc ? err.loc.column + 1 : 1,
+      code: 'CY-SYNTAX',
+    });
     return null;
   }
 }

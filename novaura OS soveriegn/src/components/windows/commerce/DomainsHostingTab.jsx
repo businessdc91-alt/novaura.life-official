@@ -17,6 +17,7 @@ import {
   exportDeployableServerZip,
   saveDomainRecord,
 } from '../../../services/commerce/commerceStoreService.js';
+import LiveTunnelPanel from './LiveTunnelPanel.jsx';
 
 function downloadBytes(filename, bytes, mime = 'application/zip') {
   const blob = new Blob([bytes], { type: mime });
@@ -37,6 +38,22 @@ export default function DomainsHostingTab({
   railSettings,
   onSaveRailSettings,
   onUpdateStore,
+  tunnelStatus,
+  tunnelBusy,
+  tunnelError,
+  onStartTunnel,
+  onStopTunnel,
+  onSyncTunnelStore,
+  onOpenQrModal,
+  onRefreshPulse,
+  tunnelNamedToken,
+  onTunnelNamedTokenChange,
+  tunnelAdminToken,
+  onTunnelAdminTokenChange,
+  tunnelWebhookSecrets,
+  onTunnelWebhookSecretsChange,
+  tunnelGatewayCreds,
+  onTunnelGatewayCredsChange,
 }) {
   const [registrar, setRegistrar] = useState('rdap');
   const [regCreds, setRegCreds] = useState(() => getRegistrarCredentials());
@@ -153,6 +170,27 @@ export default function DomainsHostingTab({
 
   return (
     <div className="space-y-5">
+      {/* 1-Click Public HTTPS Tunnel, Mobile QR & Real-Time Visitor/Order Pulse */}
+      <LiveTunnelPanel
+        activeStore={activeStore}
+        tunnelStatus={tunnelStatus}
+        tunnelBusy={tunnelBusy}
+        tunnelError={tunnelError}
+        onStartTunnel={onStartTunnel}
+        onStopTunnel={onStopTunnel}
+        onSyncStore={onSyncTunnelStore}
+        onOpenQrModal={onOpenQrModal}
+        onRefreshPulse={onRefreshPulse}
+        namedToken={tunnelNamedToken}
+        onNamedTokenChange={onTunnelNamedTokenChange}
+        adminToken={tunnelAdminToken}
+        onAdminTokenChange={onTunnelAdminTokenChange}
+        webhookSecrets={tunnelWebhookSecrets}
+        onWebhookSecretsChange={onTunnelWebhookSecretsChange}
+        gatewayCreds={tunnelGatewayCreds}
+        onGatewayCredsChange={onTunnelGatewayCredsChange}
+      />
+
       {/* Dual Hosting Command Deck: .nova Mesh + Subpath + 24/7 Server Export */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* .nova Sovereign Mesh Card */}

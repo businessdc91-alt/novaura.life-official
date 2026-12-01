@@ -1,0 +1,45 @@
+<!doctype html>
+<!-- Smoke-test harness for Pillar 4: Music Studio Pro — AI 4-Stem Separation & Horizontal Multi-Track DAW Arranger.
+     Seeds a real 4-voice stereo synthesized musical WAV track (bass + chords + arpeggio lead + drums) into real Dexie IndexedDB. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pillar 4 Live Smoke Harness — Music Studio Pro DAW &amp; 4-Stem Splitter</title>
+    <style>html, body, #root { height: 100%; margin: 0; background: #09090b; }</style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import '/src/index.css';
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { db } from '/src/database/sovereignDatabase.js';
+      import { wavBlob } from '/src/services/music/audioTools.js';
+      import { saveAudioFile } from '/src/services/music/musicStudio.js';
+      import { synthesizeBrandThemePcm } from '/src/services/venture/brandAudioSynth.js';
+      import MusicStudioWindow from '/src/components/windows/MusicStudioWindow.jsx';
+
+      window.__sovereignDb = db;
+
+      const existing = await db.music_tracks.toArray();
+      if (existing.length === 0) {
+        const synth = synthesizeBrandThemePcm({
+          brandName: 'Neon Genesis Aether',
+          genre: 'synthwave',
+          bpm: 120,
+          durationSec: 6.0,
+          sampleRate: 22050,
+        });
+        const blob = wavBlob(synth.audio);
+        await saveAudioFile(blob, {
+          title: 'Neon Aether Studio Master',
+          spec: { genre: 'Synthwave', bpm: 120, key: 'A minor', mode: 'song' },
+        });
+      }
+
+      const root = createRoot(document.getElementById('root'));
+      root.render(React.createElement(MusicStudioWindow));
+    </script>
+  </body>
+</html>

@@ -13,6 +13,9 @@ pub mod aunlock_recover_rules;
 pub mod games;
 pub mod templates;
 pub mod repair;
+pub mod tunnel;
+pub mod agency_rules;
+pub mod agency;
 mod password;
 pub mod profiles;
 mod transfers;
@@ -2018,6 +2021,14 @@ pub fn run() {
             repair::repair_apply_staged_patch,
             repair::repair_rollback_snapshot,
             repair::repair_run_verification,
+            tunnel::commerce_tunnel_detect,
+            tunnel::commerce_tunnel_start,
+            tunnel::commerce_tunnel_sync_store,
+            tunnel::commerce_tunnel_status,
+            tunnel::commerce_tunnel_ack_orders,
+            tunnel::commerce_tunnel_stop,
+            agency::agency_channel_dispatch,
+            agency::agency_test_drive_exe,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -2029,9 +2040,11 @@ pub fn run() {
 }
 
 /// Stops what Sovereign runs on this PC as it closes: downloads, the image and
-/// music engine (when AI Engines says so) and the built-in AI. Calling it twice
-/// is harmless; the second call finds nothing left to stop.
+/// music engine (when AI Engines says so), the built-in AI, and any live Commerce
+/// HTTP server / Cloudflare tunnel child. Calling it twice is harmless.
 fn stop_local_engines() {
+    agency::shutdown();
+    tunnel::shutdown();
     engines::shutdown();
     llm::shutdown();
 }

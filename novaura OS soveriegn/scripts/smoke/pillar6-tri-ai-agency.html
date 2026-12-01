@@ -1,0 +1,130 @@
+<!doctype html>
+<!-- Smoke-test harness for Pillar 6: Tri-AI Autonomous Agency & Build-a-Bot Studio inside CybeniBuilderWindow.
+     Seeds a multi-file React project with an intentional relative import defect + real Commerce Store/Order
+     into real Dexie IndexedDB so live controlled Edge can verify the full Agency end-to-end flow. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pillar 6 Live Smoke Harness — Tri-AI Autonomous Agency &amp; Build-a-Bot</title>
+    <style>html, body, #root { height: 100%; margin: 0; background: #020617; }</style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import '/src/index.css';
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { db } from '/src/database/sovereignDatabase.js';
+      import { createProject, listProjects, replaceProjectFiles } from '/src/services/cybeni/projectStore.js';
+      import CybeniBuilderWindow from '/src/components/windows/CybeniBuilderWindow.jsx';
+
+      window.__sovereignDb = db;
+
+      const SEEDED_BUGGY_FILES = [
+        {
+          path: 'index.html',
+          content: [
+            '<!DOCTYPE html>',
+            '<html lang="en">',
+            '<head>',
+            '  <meta charset="UTF-8" />',
+            '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+            '  <title>PulseMetrics Agency App</title>',
+            '</head>',
+            '<body style="margin:0;background:#0f172a;color:#f8fafc;font-family:system-ui,sans-serif;">',
+            '  <div id="root"></div>',
+            '  <script type="module" src="/src/main.jsx"><' + '/script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+        },
+        {
+          path: 'src/main.jsx',
+          content: [
+            "import React from 'react';",
+            "import { createRoot } from 'react-dom/client';",
+            "import App from './App.jsx';",
+            "createRoot(document.getElementById('root')).render(<App />);",
+          ].join('\n'),
+        },
+        {
+          path: 'src/components/StatusCard.jsx',
+          content: [
+            "import React from 'react';",
+            'export default function StatusCard({ metric = 99.4 }) {',
+            '  return (',
+            '    <div style={{ padding: 16, border: "1px solid #334155", borderRadius: 10 }}>',
+            '      <h2>Uptime Guarantee: {metric}%</h2>',
+            '      <button type="button" onClick={() => console.log("clicked")}>Inspect Status</button>',
+            '    </div>',
+            '  );',
+            '}',
+          ].join('\n'),
+        },
+        {
+          path: 'src/App.jsx',
+          // Deliberate misspelled import path so Corner-by-Corner Browser QA + Auto-Fix repairs it cleanly
+          content: [
+            "import React, { useState } from 'react';",
+            "import StatusCard from './components/StatusCrad.jsx';",
+            'export default function App() {',
+            '  const [count, setCount] = useState(0);',
+            '  return (',
+            '    <main style={{ padding: 24 }}>',
+            '      <h1>PulseMetrics Portal</h1>',
+            '      <StatusCard metric={99.8} />',
+            '      <button type="button" onClick={() => setCount(c => c + 1)}>Checks Run: {count}</button>',
+            '    </main>',
+            '  );',
+            '}',
+          ].join('\n'),
+        },
+      ];
+
+      async function boot() {
+        localStorage.removeItem('novaura_security_policy_v1');
+
+        const existing = await listProjects().catch(() => []);
+        const target = existing.find(p => p.slug === 'pulsemetrics-agency-lab');
+        if (!target) {
+          const p = await createProject('pulsemetrics-agency-lab', 'react');
+          await replaceProjectFiles(p.slug, SEEDED_BUGGY_FILES);
+        }
+
+        // Seed real store + order for Customer Care triage verification
+        const existingStore = await db.commerce_stores.get('store_agency_smoke');
+        if (!existingStore) {
+          await db.commerce_stores.put({
+            id: 'store_agency_smoke',
+            slug: 'pulsemetrics-shop',
+            name: 'PulseMetrics Shop',
+            status: 'active',
+            updatedAt: Date.now(),
+          });
+        }
+        const existingOrder = await db.commerce_orders.get('ord_agency_777');
+        if (!existingOrder) {
+          await db.commerce_orders.put({
+            id: 'ord_agency_777',
+            storeId: 'store_agency_smoke',
+            status: 'HOLD_AWAITING_SETTLEMENT',
+            totalCents: 6400,
+            customerName: 'Jordan Lee',
+            customerEmail: 'jordan@example.com',
+            guardrailReason: 'Sandbox settlement verification',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+        }
+
+        const root = createRoot(document.getElementById('root'));
+        root.render(React.createElement(CybeniBuilderWindow, { props: { project: 'pulsemetrics-agency-lab' } }));
+      }
+
+      boot().catch((err) => {
+        document.getElementById('root').innerHTML = `<pre style="color:#fb7185;padding:24px;">Boot failed: ${err?.stack || err}</pre>`;
+      });
+    </script>
+  </body>
+</html>

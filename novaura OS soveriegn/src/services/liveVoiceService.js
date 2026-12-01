@@ -327,7 +327,11 @@ export class LiveVoiceService {
         : null;
       await this.speakResponse(replyText, speechTuning);
     } catch (err) {
-      console.error('[LiveVoice] Query error:', err);
+      if (/Failed to fetch|ECONNREFUSED|NetworkError|ERR_CONNECTION_REFUSED/i.test(String(err?.message || ''))) {
+        console.warn('[LiveVoice] Local AI offline:', err.message);
+      } else {
+        console.error('[LiveVoice] Query error:', err);
+      }
       const errorMsg = {
         id: `msg_${Date.now()}`,
         role: 'assistant',

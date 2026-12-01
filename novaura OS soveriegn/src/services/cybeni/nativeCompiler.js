@@ -44,7 +44,15 @@ export async function compileNativeProject(slug, rawFiles, { checkOnly = false }
       lang,
       compiler: 'static-check',
       errors: staticIssues.map(i => i.message),
-      diagnostics: staticIssues.map(i => ({ file: i.path, line: 1, column: 1, severity: 'error', message: i.message })),
+      diagnostics: staticIssues.map(i => ({
+        file: i.path,
+        line: i.line || 1,
+        column: i.column || 1,
+        severity: 'error',
+        message: i.message,
+        ...(i.code ? { code: i.code } : {}),
+        ...(i.spec ? { spec: i.spec } : {}),
+      })),
       output: staticIssues.map(i => i.message).join('\n'),
     };
   }

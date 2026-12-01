@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- Smoke-test harness for Pillar 3: Sovereign Commerce Studio Live HTTPS Tunnel,
+     Mobile QR Modal, Real HTTP Storefront Checkout, HMAC Webhook Verification & Dexie Order Sync. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pillar 3 Live Smoke Harness — Sovereign Commerce Tunnel &amp; Mobile QR Checkout</title>
+    <style>html, body, #root { height: 100%; margin: 0; background: #020617; }</style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import '/src/index.css';
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { db } from '/src/database/sovereignDatabase.js';
+      import { createBlankStore, saveStore, saveProduct } from '/src/services/commerce/commerceStoreService.js';
+      import SovereignCommerceWindow from '/src/components/windows/SovereignCommerceWindow.jsx';
+
+      window.__sovereignDb = db;
+      window.__seedCommerceDemoStore = async () => {
+        const existing = await db.commerce_stores.toArray();
+        if (existing.length > 0) return existing[0];
+        const store = await saveStore({
+          ...createBlankStore({ name: 'Aether Sovereign Drop', niche: 'Collector TCG & Merch', primaryRail: 'stripe' }),
+          slug: 'aether-sovereign-drop',
+          tagline: 'Graded Mythic Foil Slabs & Heavyweight Studio Merch',
+        });
+        await saveProduct({
+          storeId: store.id,
+          sku: 'AETH-SLAB-01',
+          title: 'Mythic Foil Collector Slab (GEM MT 10)',
+          category: 'Collector Slabs',
+          description: 'Museum-grade acrylic slabbed holographic 300 DPI trading card with Spot-UV foil registration.',
+          retailCents: 4999,
+          shippingCents: 500,
+          supplierCostCents: 1400,
+          supplierShippingCents: 300,
+          supplier: 'unlinked',
+          variants: ['First Edition', 'Holo Reverse'],
+          stockCount: 50,
+        });
+        await saveProduct({
+          storeId: store.id,
+          sku: 'AETH-TEE-02',
+          title: 'Sovereign Heavyweight Studio Tee',
+          category: 'Apparel',
+          description: '280 GSM combed cotton streetwear tee featuring DTG chest artwork.',
+          retailCents: 2499,
+          shippingCents: 499,
+          supplierCostCents: 900,
+          supplierShippingCents: 250,
+          supplier: 'unlinked',
+          variants: ['M - Slate', 'L - Slate', 'XL - Obsidian'],
+          stockCount: 100,
+        });
+        return store;
+      };
+
+      // Seed store before mounting so SovereignCommerceWindow boots straight into live catalog
+      await window.__seedCommerceDemoStore();
+      const root = createRoot(document.getElementById('root'));
+      root.render(React.createElement(SovereignCommerceWindow));
+    </script>
+  </body>
+</html>

@@ -242,6 +242,7 @@ export default function DraggableWindow({
     )}
     <div
       ref={windowRef}
+      data-window-id={windowId || undefined}
       className={`absolute ${activeStyle.border} rounded-2xl transition-shadow duration-300`}
       style={{
         // Inline so the .rgb-border-* classes (position: relative) can't put

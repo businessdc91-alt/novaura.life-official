@@ -150,7 +150,27 @@ function cybeniTestAgent() {
   var doc = document;
   var norm = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase(); };
   var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
-  var frame = function () { return new Promise(function (r) { requestAnimationFrame(function () { requestAnimationFrame(r); }); }); };
+  var frame = function () {
+    return new Promise(function (r) {
+      var done = false;
+      var timer;
+      var finish = function () {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        r();
+      };
+      timer = setTimeout(finish, 50);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(function () {
+          if (done) return;
+          requestAnimationFrame(finish);
+        });
+      } else {
+        finish();
+      }
+    });
+  };
   var settle = function () { return sleep(60).then(frame); };
 
   function visible(el) {
@@ -601,8 +621,251 @@ function cybeniTestAgent() {
     }
   }, true);
 
+  async function runCornerAudit(cfg) {
+    cfg = cfg || {};
+    var maxInputs = Math.min(20, Math.max(0, Number(cfg.maxInputs != null ? cfg.maxInputs : 8)));
+    var maxClicks = Math.min(24, Math.max(0, Number(cfg.maxClicks != null ? cfg.maxClicks : 12)));
+    var settleWait = Math.min(1000, Math.max(20, Number(cfg.settleMs != null ? cfg.settleMs : 80)));
+    var DESTRUCTIVE_RE = /delete|remove|wipe|reset|destroy|logout|sign\s*out|purchase|pay|buy|charge|clear|erase|purge|drop|refund|transfer|checkout|submit|publish|deploy|confirm|archive|trash/i;
+    var SENSITIVE_INPUT_RE = /password|passphrase|secret|token|api.?key/i;
+
+    var runtimeErrors = [];
+    var consoleErrors = [];
+    var seenErr = {};
+    var pushErr = function (msg, isConsole) {
+      var s = String(msg || 'Unknown runtime error').slice(0, 400);
+      if (isConsole && consoleErrors.indexOf(s) < 0 && consoleErrors.length < 25) {
+        consoleErrors.push(s);
+      }
+      if (!seenErr[s] && runtimeErrors.length < 25) {
+        seenErr[s] = true;
+        runtimeErrors.push(s);
+      }
+    };
+    var onErr = function (e) { pushErr(e && (e.message || (e.error && e.error.message) || e.reason) || 'Runtime error', false); };
+    var origConsoleErr = console.error;
+    var origAlert = w.alert;
+    var origConfirm = w.confirm;
+    var origPrompt = w.prompt;
+    console.error = function () {
+      var args = [].slice.call(arguments);
+      pushErr(args.map(function (a) { return typeof a === 'string' ? a : String(a); }).join(' '), true);
+      try { origConsoleErr.apply(console, args); } catch { /* ignore */ }
+    };
+    w.alert = function () {};
+    w.confirm = function () { return false; };
+    w.prompt = function () { return null; };
+    w.addEventListener('error', onErr);
+    w.addEventListener('unhandledrejection', onErr);
+
+    var controlLabel = function (el) {
+      if (!el) return '';
+      return [
+        el.innerText || el.textContent || '',
+        el.getAttribute ? (el.getAttribute('aria-label') || '') : '',
+        el.getAttribute ? (el.getAttribute('title') || '') : '',
+        el.getAttribute ? (el.getAttribute('placeholder') || '') : '',
+        el.getAttribute ? (el.getAttribute('name') || '') : '',
+        el.id || ''
+      ].join(' ').replace(/\s+/g, ' ').trim();
+    };
+
+    var sampleValueFor = function (el) {
+      var t = String(el.type || 'text').toLowerCase();
+      if (t === 'email') return 'audit@novaura.local';
+      if (t === 'url') return 'https://example.nova';
+      if (t === 'tel') return '5550100';
+      if (t === 'date') return '2026-11-27';
+      if (t === 'number' || t === 'range') {
+        var min = Number(el.getAttribute('min'));
+        var max = Number(el.getAttribute('max'));
+        var v = Number.isFinite(min) ? min + 1 : 5;
+        if (Number.isFinite(max) && v > max) v = max;
+        return String(v);
+      }
+      return 'Audit check';
+    };
+
+    var inspectDom = function () {
+      var root = doc.getElementById('root') || doc.getElementById('app') || doc.querySelector('main');
+      var visibleText = (doc.body && doc.body.innerText || '').trim();
+      var rootEmpty = root
+        ? (root.childElementCount === 0 && !visibleText)
+        : (!doc.body || (doc.body.childElementCount <= 1 && !visibleText));
+
+      var brokenImages = [];
+      var imgs = doc.querySelectorAll('img');
+      for (var i = 0; i < imgs.length; i++) {
+        var img = imgs[i];
+        var src = img.getAttribute('src');
+        if (src && img.complete && img.naturalWidth === 0) {
+          brokenImages.push({ selector: selectorOf(img), src: String(src).slice(0, 120) });
+        }
+      }
+
+      var scrollW = doc.documentElement ? doc.documentElement.scrollWidth : 0;
+      var innerW = w.innerWidth || 0;
+      var overflow = innerW > 0 && scrollW > innerW + 2;
+
+      var deadLinks = [];
+      var links = [].slice.call(doc.querySelectorAll('a')).filter(visible);
+      for (var l = 0; l < links.length; l++) {
+        var a = links[l];
+        var rawHref = String(a.getAttribute('href') || '').trim();
+        if (!rawHref || rawHref === '#' || rawHref.toLowerCase().indexOf('javascript:') === 0) {
+          deadLinks.push({ selector: selectorOf(a), href: rawHref, text: String(a.innerText || '').trim().slice(0, 40) });
+        }
+      }
+
+      var unlabeledButtons = [];
+      var btns = [].slice.call(doc.querySelectorAll('button, [role="button"]')).filter(visible);
+      for (var b = 0; b < btns.length; b++) {
+        var btn = btns[b];
+        var lbl = (btn.innerText || '').trim() || btn.getAttribute('aria-label') || btn.getAttribute('title');
+        if (!lbl) {
+          unlabeledButtons.push({ selector: selectorOf(btn) });
+        }
+      }
+
+      var allControls = [].slice.call(doc.querySelectorAll('button, a, input, select, textarea, [role="tab"], [role="button"], form')).filter(visible);
+
+      return {
+        rootEmpty: rootEmpty,
+        overflow: overflow,
+        scrollWidth: scrollW,
+        innerWidth: innerW,
+        brokenImages: brokenImages.slice(0, 20),
+        deadLinks: deadLinks.slice(0, 20),
+        unlabeledButtons: unlabeledButtons.slice(0, 20),
+        controlsDiscovered: allControls.length,
+        textLength: visibleText.length,
+        textSample: visibleText.slice(0, 200),
+      };
+    };
+
+    var inputsFilled = 0;
+    var buttonsClicked = 0;
+    var skippedDestructive = 0;
+
+    try {
+      // Phase 1: Safe form input crawl
+      var fields = [].slice.call(doc.querySelectorAll('input, select, textarea')).filter(function (el) {
+        if (!visible(el) || el.disabled || el.readOnly) return false;
+        if (el.tagName === 'INPUT') {
+          var t = String(el.type || 'text').toLowerCase();
+          if (/^(password|hidden|file|submit|button|reset|checkbox|radio)$/.test(t)) return false;
+        }
+        return !SENSITIVE_INPUT_RE.test(controlLabel(el));
+      });
+      for (var fi = 0; fi < fields.length && inputsFilled < maxInputs; fi++) {
+        var fieldEl = fields[fi];
+        try {
+          if (fieldEl.tagName === 'SELECT') {
+            var opts = [].slice.call(fieldEl.options || []).filter(function (o) { return !o.disabled; });
+            if (opts.length > 0) {
+              var pickOpt = opts.length > 1 ? opts[1] : opts[0];
+              setValue(fieldEl, pickOpt.value);
+              inputsFilled++;
+            }
+          } else {
+            setValue(fieldEl, sampleValueFor(fieldEl));
+            inputsFilled++;
+          }
+          await sleep(Math.min(60, settleWait));
+        } catch (errFill) {
+          pushErr(errFill && errFill.message ? errFill.message : errFill);
+        }
+      }
+
+      // Phase 2: Safe interactive button/tab crawl
+      var clickCandidates = [].slice.call(doc.querySelectorAll('button, [role="tab"], [role="button"], a[href^="#"]')).filter(visible);
+      var clickedEls = [];
+      for (var ci = 0; ci < clickCandidates.length && buttonsClicked < maxClicks; ci++) {
+        var target = clickCandidates[ci];
+        if (!target || !target.isConnected || !visible(target) || target.disabled) continue;
+        if (target.getAttribute && target.getAttribute('aria-disabled') === 'true') continue;
+        if (clickedEls.indexOf(target) >= 0) continue;
+        var visibleBtnLbl = ((target.innerText || '').trim() || (target.getAttribute && (target.getAttribute('aria-label') || target.getAttribute('title'))) || '').trim();
+        if (!visibleBtnLbl && (target.tagName === 'BUTTON' || (target.getAttribute && target.getAttribute('role') === 'button'))) {
+          continue;
+        }
+        var lbl = controlLabel(target);
+        if (!lbl || DESTRUCTIVE_RE.test(lbl)) {
+          if (lbl && DESTRUCTIVE_RE.test(lbl)) skippedDestructive++;
+          continue;
+        }
+        if (target.tagName === 'A') {
+          var href = String(target.getAttribute('href') || '');
+          if (href.toLowerCase().indexOf('javascript:') === 0) continue;
+        }
+        try {
+          clickedEls.push(target);
+          click(target);
+          buttonsClicked++;
+          await sleep(settleWait);
+          await frame();
+        } catch (errClick) {
+          pushErr(errClick && errClick.message ? errClick.message : errClick);
+        }
+      }
+
+      await settle();
+      var health = inspectDom();
+      var vIssues = visualAudit();
+      var issues = [];
+      if (health.rootEmpty) {
+        issues.push({ kind: 'root-empty', message: 'Root container rendered empty.', selector: '#root' });
+      }
+      if (health.overflow) {
+        issues.push({ kind: 'horizontal-overflow', message: 'Horizontal overflow (' + health.scrollWidth + 'px > ' + health.innerWidth + 'px).', selector: 'html' });
+      }
+      for (var bi = 0; bi < health.brokenImages.length; bi++) {
+        issues.push({ kind: 'broken-image', message: 'Broken image: ' + health.brokenImages[bi].src, selector: health.brokenImages[bi].selector });
+      }
+      for (var di = 0; di < health.deadLinks.length; di++) {
+        issues.push({ kind: 'dead-link', message: 'Dead link href="' + health.deadLinks[di].href + '"', selector: health.deadLinks[di].selector });
+      }
+      for (var ui = 0; ui < health.unlabeledButtons.length; ui++) {
+        issues.push({ kind: 'unlabeled-button', message: 'Unlabeled interactive button', selector: health.unlabeledButtons[ui].selector });
+      }
+      for (var vi = 0; vi < vIssues.length; vi++) {
+        issues.push(vIssues[vi]);
+      }
+
+      return {
+        rootEmpty: health.rootEmpty,
+        overflow: health.overflow,
+        scrollWidth: health.scrollWidth,
+        innerWidth: health.innerWidth,
+        brokenImages: health.brokenImages,
+        deadLinks: health.deadLinks,
+        unlabeledButtons: health.unlabeledButtons,
+        issues: issues,
+        controlsDiscovered: health.controlsDiscovered,
+        testedControlsCount: inputsFilled + buttonsClicked,
+        inputsFilled: inputsFilled,
+        buttonsClicked: buttonsClicked,
+        skippedDestructive: skippedDestructive,
+        runtimeErrors: runtimeErrors,
+        consoleErrors: consoleErrors,
+        visualIssues: vIssues,
+        textLength: health.textLength,
+        textSample: health.textSample,
+        viewport: { width: w.innerWidth || 0, height: w.innerHeight || 0 },
+      };
+    } finally {
+      console.error = origConsoleErr;
+      w.alert = origAlert;
+      w.confirm = origConfirm;
+      w.prompt = origPrompt;
+      w.removeEventListener('error', onErr);
+      w.removeEventListener('unhandledrejection', onErr);
+    }
+  }
+
   w.__cybeniVisualAudit = visualAudit;
   w.__cybeniRunTests = runTests;
+  w.__cybeniRunCornerAudit = runCornerAudit;
   w.addEventListener('message', function (e) {
     if (e.source !== w.parent || !e.data) return;
     if (e.data.__cybeniInspect !== undefined) {
@@ -613,11 +876,46 @@ function cybeniTestAgent() {
       w.parent.postMessage({ __cybeni: true, type: 'visual-audit', visualIssues: visualAudit() }, '*');
       return;
     }
+    if (e.data.__cybeniAuditCrawl) {
+      runCornerAudit(typeof e.data.__cybeniAuditCrawl === 'object' ? e.data.__cybeniAuditCrawl : {}).then(function (report) {
+        if (w.__cybeniRestoreStorage) w.__cybeniRestoreStorage();
+        w.parent.postMessage({ __cybeni: true, type: 'audit-results', report: report }, '*');
+      }).catch(function (err) {
+        if (w.__cybeniRestoreStorage) w.__cybeniRestoreStorage();
+        var msg = String(err && err.message || err);
+        w.parent.postMessage({
+          __cybeni: true,
+          type: 'audit-results',
+          report: {
+            rootEmpty: true,
+            overflow: false,
+            brokenImages: [],
+            deadLinks: [],
+            unlabeledButtons: [],
+            issues: [{ kind: 'crawl-exception', message: msg }],
+            testedControlsCount: 0,
+            runtimeErrors: [msg],
+            consoleErrors: [],
+            visualIssues: []
+          }
+        }, '*');
+      });
+      return;
+    }
     if (!e.data.__cybeniTests) return;
     runTests(e.data.tests || []).then(function (results) {
       var audit = visualAudit();
       if (w.__cybeniRestoreStorage) w.__cybeniRestoreStorage();
       w.parent.postMessage({ __cybeni: true, type: 'test-results', results: results, visualIssues: audit }, '*');
+    }).catch(function (err) {
+      if (w.__cybeniRestoreStorage) w.__cybeniRestoreStorage();
+      var msg = String(err && err.message || err);
+      w.parent.postMessage({
+        __cybeni: true,
+        type: 'test-results',
+        results: [{ name: 'test-runner-exception', passed: false, error: msg }],
+        visualIssues: []
+      }, '*');
     });
   });
 }
@@ -627,7 +925,7 @@ export const TEST_AGENT_SOURCE = `(${cybeniTestAgent.toString()})();`;
 // Runs first in a verification run: the app starts from empty storage, as a new
 // user would see it, and the person's own preview data is put back afterwards.
 export const STORAGE_ISOLATION_SOURCE = `(function(){
-  if(!/[?&]cybeni-isolate=1/.test(location.search))return;
+  if(!/[?&]cybeni-isolate=1/.test(location.search)&&window.name!=='__cybeni_isolate__')return;
   try{
     var snap=function(s){var o={};for(var i=0;i<s.length;i++){var k=s.key(i);o[k]=s.getItem(k);}return o;};
     var keep={l:snap(localStorage),s:snap(sessionStorage)};

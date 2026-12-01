@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>NovAura Sovereign OS — Full-OS Multi-Agent Live QA Harness</title>
+  <style>
+    html, body, #root { height: 100%; width: 100%; margin: 0; background: #020617; color: #e2e8f0; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import '../../../src/index.css';
+    import '../../../src/App.css';
+    import { db } from '../../../src/database/sovereignDatabase.js';
+    import { APP_REGISTRY } from '../../../src/config/appRegistry.js';
+    import { kernel } from '../../../src/kernel/NovaKernel.js';
+    import { KernelProvider } from '../../../src/kernel/KernelProvider.jsx';
+    import { GraphicsProvider } from '../../../src/contexts/GraphicsContext.jsx';
+    import { KernelErrorBoundary } from '../../../src/kernel/KernelErrorBoundary.jsx';
+    import SovereignDesktop from '../../../src/components/SovereignDesktop.jsx';
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('onboarding') !== '1') {
+      try {
+        localStorage.setItem('novaura_onboarding_completed', 'true');
+      } catch {}
+    }
+
+    const OPEN_BETA_RECORD = Object.freeze({
+      valid: true,
+      tier: 'OPEN_BETA',
+      holder: 'QA Swarm Operator',
+      key: null,
+      isOpenBeta: true,
+    });
+
+    window.__sovereignDb = db;
+    window.__SOVEREIGN_QA__ = {
+      db,
+      kernel,
+      openApp(appId, props = {}) {
+        window.dispatchEvent(new CustomEvent('novaura-open-window', {
+          detail: { appId, props, toggle: false },
+        }));
+      },
+      closeAllWindows() {
+        const wm = kernel?.wm;
+        if (!wm) return 0;
+        const wins = wm.getAll();
+        for (const w of wins) wm.close(w.id);
+        return wins.length;
+      },
+      getOpenWindows() {
+        const wm = kernel?.wm;
+        if (!wm) return [];
+        return wm.getAll().map(w => ({ id: w.id, type: w.type || w.appType, title: w.title, state: w.state }));
+      },
+      listApps() {
+        return APP_REGISTRY
+          .filter(a => !a.userApp)
+          .map(a => ({
+            id: a.id,
+            label: a.label,
+            title: a.title,
+            category: a.category,
+            hidden: Boolean(a.hidden),
+            terminalOnly: Boolean(a.terminalOnly),
+            desktopHidden: Boolean(a.desktopHidden),
+          }));
+      },
+      async getDbCounts() {
+        const counts = {};
+        for (const table of db.tables) {
+          counts[table.name] = await table.count();
+        }
+        return counts;
+      },
+    };
+
+    createRoot(document.getElementById('root')).render(
+      React.createElement(
+        KernelErrorBoundary,
+        { windowId: 'root-desktop', windowType: 'NovAura Sovereign OS' },
+        React.createElement(
+          KernelProvider,
+          null,
+          React.createElement(
+            GraphicsProvider,
+            null,
+            React.createElement(SovereignDesktop, {
+              authRecord: OPEN_BETA_RECORD,
+              onRevoke: () => {},
+            })
+          )
+        )
+      )
+    );
+  </script>
+</body>
+</html>

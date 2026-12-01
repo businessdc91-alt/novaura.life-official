@@ -33,6 +33,7 @@ import {
   meshNodeIdFor,
 } from './sovereignMesh.js';
 import { runLocalChat, describeModelRef, parseModelRef } from './localModels.js';
+import { getSecurityPolicy } from './security/complianceService.js';
 import {
   didToPub,
   randomHex,
@@ -494,6 +495,9 @@ const _pendingCalls = new Map();
  * Resolves with the reply text.
  */
 export async function callRemoteModel(keyId, modelRef, messages, { maxTokens = 400, temperature = 0.7, timeoutMs = DEFAULT_CALL_TIMEOUT_MS } = {}) {
+  if (getSecurityPolicy().airGappedAiOnly) {
+    throw new Error('Remote Inference Exchange egress is blocked: Strict Air-Gapped Local-Only AI mode is active. Disable Air-Gap Lock in Settings → Security & SOC 2 or use a local model.');
+  }
   const me = myIdentity();
   if (!me) throw new Error('Your identity is still loading. Try again in a moment.');
   const key = await db.inference_keys.get(keyId);

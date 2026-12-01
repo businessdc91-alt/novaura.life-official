@@ -13,6 +13,8 @@ export default function PaymentsFulfillmentTab({
   onReleaseOrder,
 }) {
   const [statusNotice, setStatusNotice] = useState('');
+  const [errorNotice, setErrorNotice] = useState('');
+  const [busyOrderId, setBusyOrderId] = useState('');
 
   if (!activeStore) {
     return (
@@ -25,9 +27,33 @@ export default function PaymentsFulfillmentTab({
   const minMarginPct = activeStore.pricingPolicy?.minMarginPct ?? 25;
 
   const handleRelease = async (order) => {
-    await onReleaseOrder(order);
-    setStatusNotice(`Order ${order.id} re-evaluated through fulfillment guardrails.`);
-    setTimeout(() => setStatusNotice(''), 3500);
+    if (busyOrderId === order.id) return;
+    setBusyOrderId(order.id);
+    setErrorNotice('');
+    try {
+      await onReleaseOrder(order);
+      setStatusNotice(`Order ${order.id} re-evaluated through fulfillment guardrails.`);
+      setTimeout(() => setStatusNotice(''), 3500);
+    } catch (err) {
+      setErrorNotice(err?.message || `Failed to release order ${order.id}.`);
+    } finally {
+      setBusyOrderId('');
+    }
+  };
+
+  const handleRefund = async (order) => {
+    if (busyOrderId === order.id) return;
+    setBusyOrderId(order.id);
+    setErrorNotice('');
+    try {
+      await onRefundOrder(order);
+      setStatusNotice(`Order ${order.id} refunded with proportional 5% fee reversal.`);
+      setTimeout(() => setStatusNotice(''), 3500);
+    } catch (err) {
+      setErrorNotice(err?.message || `Failed to refund order ${order.id}.`);
+    } finally {
+      setBusyOrderId('');
+    }
   };
 
   return (
@@ -139,6 +165,13 @@ export default function PaymentsFulfillmentTab({
         </div>
       )}
 
+      {errorNotice && (
+        <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/30 text-xs text-rose-300 flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <span>{errorNotice}</span>
+        </div>
+      )}
+
       {/* Live Orders Queue */}
       <div className="space-y-2.5">
         <div className="flex items-center justify-between">
@@ -190,20 +223,22 @@ export default function PaymentsFulfillmentTab({
                     {isHeld && (
                       <button
                         type="button"
+                        disabled={busyOrderId === ord.id}
                         onClick={() => handleRelease(ord)}
-                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
                       >
-                        Verify &amp; Release
+                        {busyOrderId === ord.id ? 'Processing...' : 'Verify & Release'}
                       </button>
                     )}
-                    {!isRefunded && (
+                    {!isRefunded && !isHeld && Boolean(ord.settlement) && (
                       <button
                         type="button"
-                        onClick={() => onRefundOrder(ord)}
-                        className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-950/60 hover:bg-rose-900/60 text-rose-200 border border-rose-500/30 rounded-lg text-[11px] cursor-pointer"
+                        disabled={busyOrderId === ord.id}
+                        onClick={() => handleRefund(ord)}
+                        className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-950/60 hover:bg-rose-900/60 disabled:opacity-50 text-rose-200 border border-rose-500/30 rounded-lg text-[11px] cursor-pointer"
                       >
                         <RotateCcw className="w-3 h-3" />
-                        <span>Refund</span>
+                        <span>{busyOrderId === ord.id ? 'Refunding...' : 'Refund'}</span>
                       </button>
                     )}
                   </div>

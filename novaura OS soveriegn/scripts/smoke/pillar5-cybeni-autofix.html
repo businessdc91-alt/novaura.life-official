@@ -1,0 +1,144 @@
+<!doctype html>
+<!-- Smoke-test harness for Pillar 5: Cybeni Builder — Workspace Semantic Symbol Index,
+     Autonomous Terminal Auto-Fix Loop, and Visual Inline Diff & Checkpoint Timeline.
+     Seeds a multi-file React project with 3 deliberate compile/import/export bugs into real Dexie IndexedDB. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pillar 5 Live Smoke Harness — Cybeni Semantic Index &amp; Auto-Fix Loop</title>
+    <style>html, body, #root { height: 100%; margin: 0; background: #020617; }</style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import '/src/index.css';
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { db } from '/src/database/sovereignDatabase.js';
+      import { createProject, listProjects, replaceProjectFiles } from '/src/services/cybeni/projectStore.js';
+      import CybeniBuilderWindow from '/src/components/windows/CybeniBuilderWindow.jsx';
+
+      window.__sovereignDb = db;
+
+      const SEEDED_FILES = [
+        {
+          path: 'index.html',
+          content: [
+            '<!DOCTYPE html>',
+            '<html lang="en">',
+            '<head>',
+            '  <meta charset="UTF-8" />',
+            '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+            '  <title>Sovereign Invoice Studio</title>',
+            '</head>',
+            '<body style="margin:0;background:#0f172a;color:#f8fafc;font-family:system-ui,sans-serif;">',
+            '  <div id="root"></div>',
+            '  <script type="module" src="/src/main.jsx"><' + '/script>',
+            '</body>',
+            '</html>',
+          ].join('\n'),
+        },
+        {
+          path: 'src/main.jsx',
+          content: [
+            "import React from 'react';",
+            "import { createRoot } from 'react-dom/client';",
+            "import App from './App.jsx';",
+            "import './styles/theme.css';",
+            '',
+            "createRoot(document.getElementById('root')).render(<App />);",
+            '',
+          ].join('\n'),
+        },
+        {
+          path: 'src/styles/theme.css',
+          content: [
+            ':root {',
+            '  --accent-cyan: #22d3ee;',
+            '}',
+            '.invoice-card {',
+            '  border: 1px solid #334155;',
+            '  border-radius: 12px;',
+            '  padding: 20px;',
+            '  background: #1e293b;',
+            '}',
+            '.status-pill {',
+            '  color: var(--accent-cyan);',
+            '  font-weight: 700;',
+            '}',
+            '',
+          ].join('\n'),
+        },
+        {
+          path: 'src/utils/pricing.js',
+          // Deliberate Bug #1: Missing closing brace at EOF (Sucrase CY-SYNTAX error)
+          content: [
+            'export function calculateOrderTotal(items, taxRate = 0.08) {',
+            '  const subtotal = items.reduce((sum, item) => sum + item.price * item.qty, 0);',
+            '  return Number((subtotal * (1 + taxRate)).toFixed(2));',
+            '}',
+            '',
+            'export function formatUsd(amount) {',
+            '  return `$${Number(amount || 0).toFixed(2)}`;',
+            '',
+          ].join('\n'),
+        },
+        {
+          path: 'src/components/InvoiceCard.jsx',
+          // Deliberate Bug #2: Misspelled named export `calcOrderTotal` (actual export: `calculateOrderTotal`)
+          content: [
+            "import React from 'react';",
+            "import { calcOrderTotal, formatUsd } from '../utils/pricing.js';",
+            '',
+            'export function InvoiceCard({ items, label }) {',
+            '  const total = calcOrderTotal(items, 0.08);',
+            '  return (',
+            '    <section className="invoice-card" data-testid="invoice-card">',
+            '      <div className="status-pill">{label}</div>',
+            '      <h2>Total Due: {formatUsd(total)}</h2>',
+            '      <p>{items.length} line items verified</p>',
+            '    </section>',
+            '  );',
+            '}',
+            '',
+          ].join('\n'),
+        },
+        {
+          path: 'src/App.jsx',
+          // Deliberate Bug #3: Misspelled relative import path `./components/InvoiceCrd.jsx`
+          content: [
+            "import React from 'react';",
+            "import { InvoiceCard } from './components/InvoiceCrd.jsx';",
+            '',
+            'const SAMPLE_ITEMS = [',
+            "  { id: 1, name: 'Sovereign Node License', price: 100, qty: 1 },",
+            "  { id: 2, name: 'Spot-UV Foil Pack', price: 25, qty: 2 },",
+            '];',
+            '',
+            'export default function App() {',
+            '  return (',
+            '    <main style={{ padding: 24, maxWidth: 520, margin: "0 auto" }}>',
+            '      <h1>Sovereign Invoice Studio</h1>',
+            '      <InvoiceCard items={SAMPLE_ITEMS} label="VERIFIED LIVE" />',
+            '    </main>',
+            '  );',
+            '}',
+            '',
+          ].join('\n'),
+        },
+      ];
+
+      const existing = await listProjects();
+      let target = existing.find(p => p.slug === 'invoice-bug-lab');
+      if (!target) {
+        target = await createProject('Invoice Bug Lab', 'blank');
+      }
+      await replaceProjectFiles(target.slug, SEEDED_FILES);
+
+      const root = createRoot(document.getElementById('root'));
+      root.render(React.createElement(CybeniBuilderWindow, { props: { project: target.slug } }));
+    </script>
+  </body>
+</html>
+

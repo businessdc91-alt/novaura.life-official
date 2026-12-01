@@ -275,8 +275,10 @@ export default function SettingsDiagnosticsWindow({ defaultTab, props }) {
       const a = document.createElement('a');
       a.href = url;
       a.download = `novaura-beta-diagnostics-${Date.now()}.json`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (err) {
       alert('Failed to generate diagnostic bundle: ' + err.message);
     }

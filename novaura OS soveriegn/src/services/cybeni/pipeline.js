@@ -31,6 +31,7 @@ import { TESTS_SCHEMA, normalizeTests, normalizeRequirements, describeStep, fail
 import { pickStarter, starterFiles, STARTER_NOTE } from './starters.js';
 import { libraryNotes } from './libraryNotes.js';
 import { detectNativeLanguage, nativeReferenceNotes } from './nativeReference.js';
+import { buildSemanticContext, buildWorkspaceIndex } from './symbolIndex.js';
 
 export const TESTS_PATH = '.cybeni/acceptance.json';
 const TRIAGE_SCHEMA = {
@@ -49,7 +50,7 @@ const TRIAGE_SCHEMA = {
   required: ['verdicts'],
   additionalProperties: false,
 };
-const PROTECTED_RE = /^\.cybeni\//;
+const PROTECTED_RE = /^\.cybeni(\/|$)/i;
 
 export const MODES = {
   quick: { label: 'Quick', description: 'Fast edits on an existing project (5 passes)' },
@@ -157,14 +158,14 @@ const ROLE_IDENTITY = {
 
 // ── Parsing model output ───────────────────────────────────────────────────
 
-const PATH_RE = /[\w@][\w@.-]*(?:\/[\w@.-]+)*\.[A-Za-z0-9]{1,6}/;
+const PATH_RE = /(?:\.\/)?(?:\.[\w@-]+|[\w@][\w@.-]*)(?:\/[\w@.-]+)*\.[A-Za-z0-9]{1,6}/;
 
 function pathFromInfo(info) {
   const tokens = String(info || '').trim().split(/\s+/).filter(Boolean);
   for (const t of tokens) {
     const kv = /^(?:path|file|title|filename)=["']?([^"']+)["']?$/i.exec(t);
     // "jsx:src/App.jsx" (language, colon, path) is a common label format too.
-    const langPath = /^[a-z][a-z0-9+#-]*:([\w@][\w@./-]*)$/i.exec(t);
+    const langPath = /^[a-z][a-z0-9+#-]*:((?:\.\/)?(?:\.[\w@-]+|[\w@][\w@.-]*)(?:\/[\w@.-]+)*)$/i.exec(t);
     const candidate = kv ? kv[1] : langPath ? langPath[1] : t;
     if (candidate.includes('.') && PATH_RE.test(candidate) && PATH_RE.exec(candidate)[0] === candidate) return candidate;
   }
@@ -174,7 +175,7 @@ function pathFromInfo(info) {
 // A file label on the line just above a block: "### src/App.jsx", "**App.jsx**",
 // "`App.jsx`", "File: App.jsx" or "App.jsx:". Only a line that is nothing but a
 // label counts, so prose ("I updated App.jsx") or "DELETE: x" is never taken as one.
-const LABEL_RE = /^(?:#{1,6}\s*)?(?:\*\*|`)?(?:(?:file|path)\s*:\s*)?(?:\*\*|`)?([\w@][\w@./-]*\.[A-Za-z0-9]{1,6})(?:\*\*|`)?\s*:?\s*(?:\*\*)?$/i;
+const LABEL_RE = /^(?:#{1,6}\s*)?(?:\*\*|`)?(?:(?:file|path)\s*:\s*)?(?:\*\*|`)?((?:\.\/)?(?:\.[\w@-]+|[\w@][\w@.-]*)(?:\/[\w@.-]+)*\.[A-Za-z0-9]{1,6})(?:\*\*|`)?\s*:?\s*(?:\*\*)?$/i;
 
 function pathFromPreamble(text) {
   const line = text.split('\n').map(l => l.trim()).filter(Boolean).pop() || '';
@@ -280,12 +281,12 @@ export function parseFileBlocks(text) {
 // "// src/App.jsx", "/* styles.css */", "<!-- index.html -->" or "# app.py" as the first line.
 function pathFromFirstLineComment(body) {
   const first = body.split('\n')[0].trim();
-  const m = /^(?:\/\/|#|\/\*|<!--)\s*(?:file:\s*|path:\s*)?([\w@][\w@./-]*\.[A-Za-z0-9]{1,6})\s*(?:\*\/|-->)?$/i.exec(first);
+  const m = /^(?:\/\/|#|\/\*|<!--)\s*(?:file:\s*|path:\s*)?((?:\.\/)?(?:\.[\w@-]+|[\w@][\w@.-]*)(?:\/[\w@.-]+)*\.[A-Za-z0-9]{1,6})\s*(?:\*\/|-->)?$/i.exec(first);
   return m && PATH_RE.exec(m[1])?.[0] === m[1] ? m[1] : null;
 }
 
 // The model could not be loaded or reached (as opposed to a bad request); another model can stand in.
-const UNAVAILABLE_RE = /out[- ]of[- ]memory|failed to allocate|unable to allocate|process has terminated|failed to load|not loaded|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|network ?error/i;
+const UNAVAILABLE_RE = /out[- ]of[- ]memory|failed to allocate|unable to allocate|process has terminated|failed to load|not loaded|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|network ?error|air[- ]?gap|egress is blocked/i;
 
 // Which other roles' models stand in for a role, best first. A reviewer never falls
 // back to the developer's model: a model reviewing its own code is not a review.
@@ -353,27 +354,40 @@ function contextBudget(modelKey) {
 
 const ASSET_STUB_RE = /^data:(image|audio|video|font|application\/octet-stream)/i;
 
-/** Files as fenced blocks within a character budget; focus files go first. */
-function projectContext(files, budget, focus = []) {
-  const order = [...new Set([...focus.filter(p => files.has(p)), ...files.keys()])];
-  const parts = [];
-  const omitted = [];
-  let used = 0;
-  for (const p of order) {
-    const raw = String(files.get(p) ?? '');
-    const content = ASSET_STUB_RE.test(raw.trim())
-      ? `/* Binary asset "${p}" (${raw.length} chars data URL) — import or reference directly without rewriting. */`
-      : raw;
-    const block = `\`\`\`${p}\n${content}\n\`\`\``;
-    if (used + block.length > budget) {
-      omitted.push(p);
-      continue;
-    }
-    parts.push(block);
-    used += block.length;
+/** Files as fenced blocks within a character budget; excludes .cybeni/, ranks semantically and avoids double-serialization. */
+function projectContext(files, budget, focus = [], query = '') {
+  if (!files.size) return '(empty project)';
+  const visible = new Map();
+  for (const [p, content] of files.entries()) {
+    if (PROTECTED_RE.test(p)) continue;
+    visible.set(p, content);
   }
-  if (omitted.length) parts.push(`(Not shown to fit your context window: ${omitted.join(', ')}. Do not rewrite these unless needed.)`);
-  return parts.length ? parts.join('\n\n') : '(empty project)';
+  if (!visible.size) return '(empty project)';
+  const cleanFocus = focus.filter(p => visible.has(p));
+  if (!String(query || '').trim()) {
+    const order = [...new Set([...cleanFocus, ...visible.keys()])];
+    const parts = [];
+    let used = 0;
+    let exceeds = false;
+    for (const p of order) {
+      const raw = String(visible.get(p) ?? '');
+      const content = ASSET_STUB_RE.test(raw.trim())
+        ? `/* Binary asset "${p}" (${raw.length} chars data URL) — import or reference directly without rewriting. */`
+        : raw;
+      const block = `\`\`\`${p}\n${content}\n\`\`\``;
+      if (used + block.length > budget) {
+        exceeds = true;
+        break;
+      }
+      parts.push(block);
+      used += block.length;
+    }
+    if (!exceeds) {
+      return parts.length ? parts.join('\n\n') : '(empty project)';
+    }
+  }
+  const index = buildWorkspaceIndex(visible);
+  return buildSemanticContext(index, visible, { query: String(query || ''), budget, focusPaths: cleanFocus });
 }
 
 // ── Runner ─────────────────────────────────────────────────────────────────
@@ -476,7 +490,7 @@ export async function runPipeline(input, hooks) {
       notes ? `## Library notes\n${notes}` : '',
       directive && code ? `## Orchestrator directive\n${directive}` : '',
       extra,
-      `## Project files\n${projectContext(files, contextBudget(modelKey), focus)}`,
+      `## Project files\n${projectContext(files, contextBudget(modelKey), focus, `${request}\n${task}`)}`,
       `## Your task\n${task}`,
     ].filter(Boolean).join('\n\n');
     const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];

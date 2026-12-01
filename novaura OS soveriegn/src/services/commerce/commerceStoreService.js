@@ -303,9 +303,30 @@ export async function processOrderThroughGuardrails({
   supplierCredentials = null,
   settlementStatus = 'pending',
   autoSubmitSupplier = true,
+  allowHeldReeval = false,
 }) {
   const existingOrders = await listStoreOrders(store.id);
-  const existingIds = new Set(existingOrders.map(o => o.externalPaymentId).filter(Boolean));
+  const existingById = order?.id ? existingOrders.find((o) => o.id === order.id) : null;
+  const existingByExt = order?.externalPaymentId
+    ? existingOrders.find((o) => o.externalPaymentId && o.externalPaymentId === order.externalPaymentId)
+    : null;
+
+  const isHeldRecord = (rec) => Boolean(rec && String(rec.status || '').startsWith('HOLD_'));
+  const canUpgradeHeldSameOrder =
+    Boolean(existingById) &&
+    isHeldRecord(existingById) &&
+    (allowHeldReeval || settlementStatus === 'settled');
+
+  // Build idempotency set over BOTH order.id (for already-processed/non-held orders) AND externalPaymentId
+  const existingIds = new Set();
+  for (const o of existingOrders) {
+    if (canUpgradeHeldSameOrder && o.id === existingById.id) {
+      continue;
+    }
+    if (o.externalPaymentId) existingIds.add(o.externalPaymentId);
+    if (o.id && !isHeldRecord(o)) existingIds.add(o.id);
+  }
+
   const check = evaluateFulfillmentGuardrails({
     order,
     existingOrderIds: existingIds,
@@ -315,6 +336,12 @@ export async function processOrderThroughGuardrails({
     settlementStatus,
   });
 
+  // P3-C1: Non-destructive DUPLICATE_IGNORED — NEVER call saveOrder() on an already-processed order!
+  if (check.status === 'DUPLICATE_IGNORED') {
+    const existing = existingById || existingByExt || order;
+    return { order: existing, decision: check, check, ledgerEntries: [] };
+  }
+
   if (!check.approved) {
     const heldOrder = await saveOrder({
       ...order,
@@ -323,7 +350,7 @@ export async function processOrderThroughGuardrails({
       guardrailReason: check.reason,
       settlement: check.settlement || order.settlement || null,
     });
-    return { order: heldOrder, decision: check };
+    return { order: heldOrder, decision: check, check, ledgerEntries: [] };
   }
 
   let supplierOrderId = order.supplierOrderId || '';
@@ -356,22 +383,43 @@ export async function processOrderThroughGuardrails({
     settlement: check.settlement,
   });
 
+  // P3-C3: Deterministic ledger entry IDs (`${order.id}:${type}`) prevent duplicate ledger rows under retries/races
   const s = check.settlement;
-  await Promise.all([
-    appendLedgerEntry({ storeId: store.id, orderId: savedOrder.id, type: 'sale_gross', rail: savedOrder.rail, amountCents: s.grossRevenueCents }),
-    appendLedgerEntry({ storeId: store.id, orderId: savedOrder.id, type: 'gateway_fee', rail: savedOrder.rail, amountCents: -s.gatewayFeeCents }),
-    appendLedgerEntry({ storeId: store.id, orderId: savedOrder.id, type: 'supplier_purchase', rail: savedOrder.rail, amountCents: -s.supplierCostCents }),
-    appendLedgerEntry({ storeId: store.id, orderId: savedOrder.id, type: 'shipping_cost', rail: savedOrder.rail, amountCents: -s.supplierShippingCents }),
-    appendLedgerEntry({ storeId: store.id, orderId: savedOrder.id, type: 'platform_profit_fee_5pct', rail: savedOrder.rail, amountCents: s.platformProfitFeeCents }),
-  ]);
+  const ledgerSpecs = [
+    { type: 'sale_gross', amountCents: s.grossRevenueCents },
+    { type: 'gateway_fee', amountCents: -s.gatewayFeeCents },
+    { type: 'supplier_purchase', amountCents: -s.supplierCostCents },
+    { type: 'shipping_cost', amountCents: -s.supplierShippingCents },
+    { type: 'platform_profit_fee_5pct', amountCents: s.platformProfitFeeCents },
+  ];
+  const ledgerEntries = await Promise.all(
+    ledgerSpecs.map((entry) =>
+      appendLedgerEntry({
+        id: `${savedOrder.id}:${entry.type}`,
+        storeId: store.id,
+        orderId: savedOrder.id,
+        type: entry.type,
+        rail: savedOrder.rail,
+        amountCents: entry.amountCents,
+      })
+    )
+  );
 
-  return { order: savedOrder, decision: check };
+  return { order: savedOrder, decision: check, check, ledgerEntries };
 }
 
 /**
  * Refund an order and proportionally reverse the 5% platform net-profit fee.
  */
 export async function refundStoreOrder({ store, order, refundAmountCents }) {
+  if (!order) throw new Error('Order is required to issue a refund.');
+  if (order.status === 'REFUNDED') {
+    throw new Error(`Order ${order.id} has already been refunded.`);
+  }
+  if (String(order.status || '').startsWith('HOLD_') || !order.settlement) {
+    throw new Error(`Cannot refund held or unsettled order ${order.id} (status: ${order.status || 'unknown'}).`);
+  }
+
   const targetRefund = refundAmountCents ?? order.settlement?.grossChargedCents ?? order.subtotalCents ?? 0;
   const calc = computeProportionalRefund({
     orderSettlement: order.settlement || { grossChargedCents: targetRefund, platformProfitFeeCents: 0 },
@@ -386,6 +434,7 @@ export async function refundStoreOrder({ store, order, refundAmountCents }) {
   });
 
   await appendLedgerEntry({
+    id: `${order.id}:refund`,
     storeId: store.id,
     orderId: order.id,
     type: 'refund',
@@ -395,6 +444,7 @@ export async function refundStoreOrder({ store, order, refundAmountCents }) {
 
   if (calc.refundPlatformFeeCents > 0) {
     await appendLedgerEntry({
+      id: `${order.id}:refund_platform_profit_fee_5pct`,
       storeId: store.id,
       orderId: order.id,
       type: 'platform_profit_fee_5pct',

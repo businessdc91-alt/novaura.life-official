@@ -62,6 +62,7 @@ function runFrame(published, tests, { timeoutMs, settleMs }) {
   frame.setAttribute('aria-hidden', 'true');
   frame.style.cssText = 'position:fixed;left:-12000px;top:0;width:1024px;height:768px;border:0;opacity:0;pointer-events:none;';
   const errors = [];
+  const errorDetails = [];
   const logs = [];
   let ready = null;
   let results = [];
@@ -75,7 +76,7 @@ function runFrame(published, tests, { timeoutMs, settleMs }) {
       clearTimeout(settleTimer);
       clearTimeout(testTimer);
       frame.remove();
-      resolve({ errors, logs, ready, timedOut, results, visualIssues });
+      resolve({ errors, errorDetails, logs, ready, timedOut, results, visualIssues });
     };
     const startTests = () => {
       // Always sent, even with no tests: the agent then restores the person's storage.
@@ -89,8 +90,16 @@ function runFrame(published, tests, { timeoutMs, settleMs }) {
     const onMessage = (e) => {
       if (e.source !== frame.contentWindow || !e.data?.__cybeni) return;
       const d = e.data;
-      if (d.type === 'error') errors.push(d.message + (d.line ? ` (line ${d.line})` : ''));
-      else if (d.type === 'console') {
+      if (d.type === 'error') {
+        errors.push(d.message + (d.line ? ` (line ${d.line})` : ''));
+        errorDetails.push({
+          message: String(d.message || ''),
+          source: String(d.source || ''),
+          line: Number(d.line) || 0,
+          column: Number(d.column) || 0,
+          stack: String(d.stack || ''),
+        });
+      } else if (d.type === 'console') {
         logs.push({ level: d.level, text: d.text });
         if (d.level === 'error' && !isNoise(d.text)) errors.push(d.text);
       } else if (d.type === 'ready' && !ready) {
@@ -107,7 +116,10 @@ function runFrame(published, tests, { timeoutMs, settleMs }) {
     const hardTimer = setTimeout(() => finish(true), timeoutMs);
     window.addEventListener('message', onMessage);
     if (published.src) frame.src = `${published.src}&cybeni-isolate=1&t=${Math.random().toString(36).slice(2)}`;
-    else frame.srcdoc = published.srcdoc;
+    else {
+      frame.name = '__cybeni_isolate__';
+      frame.srcdoc = published.srcdoc;
+    }
     document.body.appendChild(frame);
   });
 }
@@ -142,6 +154,7 @@ export async function verifyInHiddenFrame(files, { session = newSessionId(), tim
   }
   return {
     errors: unique,
+    errorDetails: first.errorDetails || [],
     blank: first.ready ? Boolean(first.ready.empty) : true,
     timedOut: first.timedOut,
     logs: first.logs,
@@ -149,4 +162,239 @@ export async function verifyInHiddenFrame(files, { session = newSessionId(), tim
     tests: testResults,
     visualIssues: first.visualIssues || [],
   };
+}
+
+function runAuditCrawlFrame(published, viewport, { timeoutMs, settleMs }) {
+  const width = Math.max(240, Number(viewport?.width) || 1280);
+  const height = Math.max(320, Number(viewport?.height) || 800);
+  const vpName = String(viewport?.name || `${width}x${height}`);
+
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', published.sandbox);
+  frame.setAttribute('aria-hidden', 'true');
+  frame.style.cssText = `position:fixed;left:-12000px;top:0;width:${width}px;height:${height}px;border:0;opacity:0;pointer-events:none;`;
+
+  const errors = [];
+  const errorDetails = [];
+  const logs = [];
+  let ready = null;
+  let report = null;
+
+  return new Promise((resolve) => {
+    let settleTimer = null;
+    let crawlTimer = null;
+    let hardTimer = null;
+    let finished = false;
+
+    const finish = (timedOut) => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener('message', onMessage);
+      clearTimeout(hardTimer);
+      clearTimeout(settleTimer);
+      clearTimeout(crawlTimer);
+      try {
+        frame.remove();
+      } catch {
+        /* already removed */
+      }
+      const crawlErrors = Array.isArray(report?.runtimeErrors) ? report.runtimeErrors : [];
+      const mergedErrors = [...new Set([...errors, ...crawlErrors])];
+      const frameConsoleErrors = logs
+        .filter(l => l?.level === 'error' && !isNoise(l.text))
+        .map(l => String(l.text));
+      const crawlConsoleErrors = Array.isArray(report?.consoleErrors) ? report.consoleErrors : [];
+      const consoleErrors = [...new Set([...frameConsoleErrors, ...crawlConsoleErrors])];
+
+      const overflow = Boolean(report?.overflow);
+      const brokenImages = Array.isArray(report?.brokenImages) ? report.brokenImages : [];
+      const deadLinks = Array.isArray(report?.deadLinks) ? report.deadLinks : [];
+      const unlabeledButtons = Array.isArray(report?.unlabeledButtons) ? report.unlabeledButtons : [];
+      const vIssues = Array.isArray(report?.visualIssues)
+        ? report.visualIssues
+        : (Array.isArray(ready?.visualIssues) ? ready.visualIssues : []);
+      const reportIssues = Array.isArray(report?.issues) ? report.issues : [];
+      const blank = ready
+        ? (report ? Boolean(report.rootEmpty) : Boolean(ready.empty))
+        : true;
+
+      const issues = reportIssues.length > 0
+        ? reportIssues.map(it => ({ ...it, viewport: vpName }))
+        : [
+            ...(blank ? [{ kind: 'root-empty', message: 'Root container rendered empty.', selector: '#root', viewport: vpName }] : []),
+            ...(overflow ? [{ kind: 'horizontal-overflow', message: `Horizontal overflow on ${vpName}.`, selector: 'html', viewport: vpName }] : []),
+            ...brokenImages.map(bi => ({ kind: 'broken-image', message: `Broken image: ${bi.src || ''}`, selector: bi.selector || 'img', viewport: vpName })),
+            ...deadLinks.map(dl => ({ kind: 'dead-link', message: `Dead link href="${dl.href || ''}"`, selector: dl.selector || 'a', viewport: vpName })),
+            ...unlabeledButtons.map(ub => ({ kind: 'unlabeled-button', message: 'Unlabeled interactive button', selector: ub.selector || 'button', viewport: vpName })),
+            ...vIssues.map(vi => ({ ...vi, viewport: vpName })),
+          ];
+
+      const testedControlsCount = Number.isFinite(Number(report?.testedControlsCount))
+        ? Number(report.testedControlsCount)
+        : ((Number(report?.inputsFilled) || 0) + (Number(report?.buttonsClicked) || 0));
+
+      resolve({
+        viewport: vpName,
+        width,
+        height,
+        ready: Boolean(ready),
+        blank,
+        timedOut,
+        errors: mergedErrors,
+        runtimeErrors: mergedErrors,
+        consoleErrors,
+        errorDetails,
+        logs,
+        testedControlsCount,
+        overflow,
+        brokenImages,
+        deadLinks,
+        unlabeledButtons,
+        issues,
+        report: report || null,
+        visualIssues: vIssues,
+      });
+    };
+
+    const startCrawl = () => {
+      try {
+        frame.contentWindow?.postMessage(
+          { __cybeniAuditCrawl: { maxInputs: 8, maxClicks: 12, settleMs: 80 } },
+          published.origin === 'null' ? '*' : published.origin
+        );
+      } catch (err) {
+        errors.push(`Failed to trigger audit crawl: ${err?.message || err}`);
+        finish(false);
+        return;
+      }
+      crawlTimer = setTimeout(() => {
+        errors.push(`Corner audit crawl timed out on viewport "${vpName}".`);
+        finish(true);
+      }, Math.max(4000, timeoutMs));
+    };
+
+    const onMessage = (e) => {
+      if (e.source !== frame.contentWindow || !e.data?.__cybeni) return;
+      const d = e.data;
+      if (d.type === 'error') {
+        errors.push(d.message + (d.line ? ` (line ${d.line})` : ''));
+        errorDetails.push({
+          message: String(d.message || ''),
+          source: String(d.source || ''),
+          line: Number(d.line) || 0,
+          column: Number(d.column) || 0,
+          stack: String(d.stack || ''),
+        });
+      } else if (d.type === 'console') {
+        logs.push({ level: d.level, text: d.text });
+        if (d.level === 'error' && !isNoise(d.text)) errors.push(d.text);
+      } else if (d.type === 'ready' && !ready) {
+        ready = d;
+        clearTimeout(hardTimer);
+        settleTimer = setTimeout(startCrawl, settleMs);
+      } else if (d.type === 'audit-results') {
+        report = d.report || null;
+        finish(false);
+      }
+    };
+
+    hardTimer = setTimeout(() => finish(true), timeoutMs);
+    window.addEventListener('message', onMessage);
+    if (published.src) frame.src = `${published.src}&cybeni-isolate=1&t=${Math.random().toString(36).slice(2)}`;
+    else {
+      frame.name = '__cybeni_isolate__';
+      frame.srcdoc = published.srcdoc;
+    }
+    document.body.appendChild(frame);
+  });
+}
+
+/**
+ * Run a corner-by-corner DOM & interaction audit in hidden frame(s) across desktop & mobile
+ * viewports, plus optional acceptance tests, always removing frames and clearing preview state.
+ */
+export async function auditProjectInHiddenFrame(
+  files,
+  {
+    session = newSessionId(),
+    timeoutMs = 15000,
+    settleMs = 700,
+    viewports = [
+      { name: 'desktop', width: 1280, height: 800 },
+      { name: 'mobile', width: 390, height: 844 },
+    ],
+    tests = [],
+  } = {}
+) {
+  const safeViewports = Array.isArray(viewports) && viewports.length
+    ? viewports
+    : [{ name: 'desktop', width: 1280, height: 800 }];
+
+  const published = await publishPreview(session, files);
+  try {
+    const viewportReports = [];
+    const errors = [];
+    const errorDetails = [];
+    const visualIssues = [];
+
+    for (const vp of safeViewports) {
+      const vpRes = await runAuditCrawlFrame(published, vp, { timeoutMs, settleMs });
+      viewportReports.push(vpRes);
+      for (const e of vpRes.errors) errors.push(e);
+      for (const ed of vpRes.errorDetails) errorDetails.push(ed);
+      for (const vi of vpRes.visualIssues) visualIssues.push({ ...vi, viewport: vpRes.viewport });
+      if (vpRes.timedOut && !vpRes.ready) {
+        errors.push(`The app did not finish loading within ${Math.round(timeoutMs / 1000)} seconds on ${vpRes.viewport}.`);
+      }
+    }
+
+    const testResults = [];
+    const anyReady = viewportReports.some(v => v.ready);
+    if (Array.isArray(tests) && tests.length > 0) {
+      if (anyReady) {
+        for (const test of tests) {
+          const run = await runFrame(published, [test], { timeoutMs, settleMs: Math.min(settleMs, 600) });
+          testResults.push(run.results[0] || {
+            id: test.id,
+            requirement: test.requirement || '',
+            name: test.name,
+            passed: false,
+            failedStep: -1,
+            message: run.ready ? 'The test did not report a result.' : 'The app did not load for this test.',
+          });
+        }
+      } else {
+        for (const test of tests) {
+          testResults.push({
+            id: test.id,
+            requirement: test.requirement || '',
+            name: test.name,
+            passed: false,
+            failedStep: -1,
+            message: 'The app never finished loading, so the test could not run.',
+          });
+        }
+      }
+    }
+
+    const uniqueErrors = [...new Set(errors)].slice(0, 20);
+    const blank = viewportReports.some(v => v.blank);
+    const timedOut = viewportReports.some(v => v.timedOut);
+    const testsPassed = testResults.every(t => t.passed);
+    const totalIssues = viewportReports.reduce((sum, v) => sum + (v.issues?.length || 0), 0);
+
+    return {
+      ok: uniqueErrors.length === 0 && !blank && !timedOut && testsPassed && (published.issues?.length || 0) === 0 && visualIssues.length === 0 && totalIssues === 0,
+      blank,
+      timedOut,
+      errors: uniqueErrors,
+      errorDetails,
+      staticIssues: published.issues || [],
+      viewports: viewportReports,
+      tests: testResults,
+      visualIssues,
+    };
+  } finally {
+    await clearPreview(session);
+  }
 }

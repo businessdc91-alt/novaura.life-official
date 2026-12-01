@@ -34,6 +34,9 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 
 pub fn set_airgap(enabled: bool) -> bool {
     CLOUD_AIRGAP_ENABLED.store(enabled, Ordering::SeqCst);
+    if enabled {
+        crate::tunnel::stop_external_tunnel_if_airgapped();
+    }
     enabled
 }
 

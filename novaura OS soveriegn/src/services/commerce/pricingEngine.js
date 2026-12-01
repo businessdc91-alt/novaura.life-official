@@ -207,11 +207,14 @@ export function evaluateFulfillmentGuardrails({
     return { approved: false, status: 'HOLD_INVALID_ORDER', reason: 'Missing order object.' };
   }
 
-  if (order.externalPaymentId && existingOrderIds.has(order.externalPaymentId)) {
+  if (
+    (order.externalPaymentId && existingOrderIds.has(order.externalPaymentId)) ||
+    (order.id && existingOrderIds.has(order.id))
+  ) {
     return {
       approved: false,
       status: 'DUPLICATE_IGNORED',
-      reason: `Payment idempotency lock: ${order.externalPaymentId} already processed.`,
+      reason: `Payment idempotency lock: ${order.externalPaymentId || order.id} already processed.`,
     };
   }
 
@@ -228,6 +231,17 @@ export function evaluateFulfillmentGuardrails({
       approved: false,
       status: 'HOLD_ADDRESS_INVALID',
       reason: 'Customer shipping address is incomplete or missing 2-letter ISO country code.',
+    };
+  }
+
+  const isSandboxOrder =
+    order.paymentMode === 'local_sandbox_test' || order.confirmedVia === 'local_sandbox_hmac';
+  const effectiveSettlement = order.settlementStatus || settlementStatus;
+  if (isSandboxOrder && !(effectiveSettlement === 'settled' && order.confirmedVia !== 'local_sandbox_hmac')) {
+    return {
+      approved: false,
+      status: 'HOLD_AWAITING_SETTLEMENT',
+      reason: 'Sandbox test order held for operator review — no real payment was settled.',
     };
   }
 

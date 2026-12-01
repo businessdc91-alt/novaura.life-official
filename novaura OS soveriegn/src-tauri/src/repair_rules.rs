@@ -23,6 +23,8 @@ const PROTECTED_PATH_FRAGMENTS: &[&str] = &[
     "trustedauthorities",
     "license",
     "cloud.rs",
+    "tunnel.rs",
+    "tunnel_rules.rs",
     "password.rs",
     "preview.rs",
     "main.rs",

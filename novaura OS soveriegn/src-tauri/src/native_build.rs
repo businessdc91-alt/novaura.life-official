@@ -65,6 +65,8 @@ pub struct NativeCompileResult {
     pub exe_name: String,
     pub exe_path: String,
     pub exe_size: u64,
+    /// Lowercase hex SHA-256 of the primary compiled executable (when built and present).
+    pub exe_sha256: Option<String>,
     /// The program when it is a single file (g++, csc).
     pub exe_base64: Option<String>,
     /// Every file the program needs to run (a `dotnet` build is an .exe plus its .dll and
@@ -271,6 +273,7 @@ fn compile_blocking(
         exe_name: exe_name.clone(),
         exe_path: String::new(),
         exe_size: 0,
+        exe_sha256: None,
         exe_base64: None,
         artifacts: Vec::new(),
         errors,
@@ -285,12 +288,33 @@ fn compile_blocking(
         let exe = built.output_dir.as_ref().map_or_else(|| build_root.join(&exe_name), |d| d.join(&exe_name));
         result.exe_path = exe.to_string_lossy().to_string();
         result.exe_size = fs::metadata(&exe).map(|m| m.len()).unwrap_or(0);
+        if exe.is_file() {
+            result.exe_sha256 = compute_file_sha256_hex(&exe);
+        }
         if artifacts.len() == 1 {
             result.exe_base64 = Some(artifacts[0].base64.clone());
         }
         result.artifacts = artifacts;
     }
     Ok(result)
+}
+
+fn compute_file_sha256_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn collect_artifacts_single(exe: &Path) -> Result<Vec<NativeArtifact>, String> {

@@ -68,6 +68,7 @@ export default function HoloChessWindow() {
   const allCurrentLegalMoves = useMemo(() => getLegalMoves(fen), [fen]);
   const noMoves = allCurrentLegalMoves.length === 0;
   const draw = useMemo(() => (noMoves ? null : drawReason(parsed)), [noMoves, parsed]);
+  const inCheckmate = Boolean(!result && noMoves && inCheck);
 
   const ending = result
     || (noMoves && inCheck && { title: winnerTitle(activeColor === 'w' ? 'b' : 'w'), detail: `Decisive Checkmate delivered on Move ${Math.ceil(moveHistory.length / 2)}.` })

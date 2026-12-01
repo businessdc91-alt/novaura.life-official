@@ -22,7 +22,50 @@ function safeJsonForScript(obj) {
   return JSON.stringify(obj)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+const ALLOWED_CHECKOUT_REDIRECT_HOSTS = [
+  'checkout.stripe.com',
+  'pay.stripe.com',
+  'square.link',
+  'squareup.com',
+  'squareupsandbox.com',
+  'paypal.com',
+  'sandbox.paypal.com',
+];
+
+export function isSafeCheckoutRedirectUrl(rawUrl, currentHostname = '') {
+  const nextUrl = String(rawUrl || '').trim();
+  if (!nextUrl || /[\r\n\0]/.test(nextUrl)) return false;
+  // Block protocol-relative (`//evil.com`) and backslash-relative (`/\evil.com`) open redirects
+  if (nextUrl.startsWith('/')) {
+    return !nextUrl.startsWith('//') && !nextUrl.startsWith('/\\');
+  }
+  if (!nextUrl.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(nextUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (currentHostname && host === String(currentHostname).toLowerCase()) return true;
+    return ALLOWED_CHECKOUT_REDIRECT_HOSTS.some(
+      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeStorefrontImageUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s || /[\r\n\0]/.test(s)) return '';
+  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) return s;
+  if (/^https?:\/\//i.test(s) || /^blob:/i.test(s)) return s;
+  // Allow safe raster data URIs only (never data:image/svg+xml or javascript:)
+  if (/^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=\s]+$/i.test(s)) return s;
+  return '';
 }
 
 /**
@@ -53,7 +96,7 @@ export function buildStandaloneStorefrontHtml({
     retailCents: Math.max(100, Math.round(Number(p.retailCents) || 1999)),
     shippingCents: Math.max(0, Math.round(Number(p.shippingCents) || 0)),
     variants: Array.isArray(p.variants) && p.variants.length ? p.variants.map(String) : ['Standard'],
-    image: Array.isArray(p.images) && p.images[0] ? String(p.images[0]) : '',
+    image: sanitizeStorefrontImageUrl(Array.isArray(p.images) && p.images[0] ? String(p.images[0]) : ''),
     supplierLinkStatus: String(p.supplierLinkStatus || 'draft_needs_supplier'),
     stockCount: Number(p.stockCount ?? 0),
   }));
@@ -137,9 +180,15 @@ export function buildStandaloneStorefrontHtml({
       <button id="close-cart" class="btn" type="button">Close</button>
     </div>
     <div id="cart-items" style="display:flex;flex-direction:column;gap:8px;"></div>
-    <div style="display:flex;justify-content:space-between;font-weight:700;padding-top:6px;border-top:1px solid var(--border);">
-      <span>Subtotal</span>
-      <span id="cart-total">$0.00</span>
+    <div style="display:flex;flex-direction:column;gap:4px;padding-top:6px;border-top:1px solid var(--border);font-size:13px;">
+      <div style="display:flex;justify-content:space-between;color:var(--muted);">
+        <span>Est. Shipping</span>
+        <span id="cart-shipping">$0.00</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-weight:700;font-size:14px;">
+        <span>Total</span>
+        <span id="cart-total">$0.00</span>
+      </div>
     </div>
     <form id="checkout-form" style="display:flex;flex-direction:column;gap:8px;">
       <input name="name" required placeholder="Full Name" />
@@ -172,11 +221,46 @@ export function buildStandaloneStorefrontHtml({
 (() => {
   const BOOT = ${safeJsonForScript(bootPayload)};
   const CART_KEY = 'novaura_cart:' + BOOT.slug;
+  const ALLOWED_CHECKOUT_HOSTS = ['checkout.stripe.com','pay.stripe.com','square.link','squareup.com','squareupsandbox.com','paypal.com','sandbox.paypal.com'];
   const fmt = (c) => '$' + ((Number(c) || 0) / 100).toFixed(2);
   const esc = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  const safeImg = (u) => {
+    const s = String(u || '').trim();
+    if (!s || /[\\r\\n\\0]/.test(s)) return '';
+    if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\\\')) return s;
+    if (/^https?:\\/\\//i.test(s) || /^blob:/i.test(s)) return s;
+    if (/^data:image\\/(png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=\\s]+$/i.test(s)) return s;
+    return '';
+  };
+  const isSafeRedirect = (raw) => {
+    const nextUrl = String(raw || '').trim();
+    if (!nextUrl || /[\\r\\n\\0]/.test(nextUrl)) return false;
+    if (nextUrl.startsWith('/')) return !nextUrl.startsWith('//') && !nextUrl.startsWith('/\\\\');
+    if (!nextUrl.startsWith('https://')) return false;
+    try {
+      const parsed = new URL(nextUrl);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+      const host = parsed.hostname.toLowerCase();
+      if (window.location?.hostname && host === window.location.hostname.toLowerCase()) return true;
+      return ALLOWED_CHECKOUT_HOSTS.some((a) => host === a || host.endsWith('.' + a));
+    } catch { return false; }
+  };
 
   let cart = [];
-  try { cart = JSON.parse(localStorage.getItem(CART_KEY) || '[]'); } catch { cart = []; }
+  try {
+    const rawCart = JSON.parse(localStorage.getItem(CART_KEY) || '[]');
+    cart = Array.isArray(rawCart)
+      ? rawCart.filter((it) => it && typeof it === 'object' && it.id && Number(it.quantity) >= 1).map((it) => ({
+          id: String(it.id),
+          sku: String(it.sku || ''),
+          title: String(it.title || 'Product'),
+          variant: String(it.variant || 'Standard'),
+          retailCents: Math.max(100, Math.round(Number(it.retailCents) || 100)),
+          shippingCents: Math.max(0, Math.round(Number(it.shippingCents) || 0)),
+          quantity: Math.max(1, Math.min(99, Math.round(Number(it.quantity) || 1))),
+        }))
+      : [];
+  } catch { cart = []; }
   const saveCart = () => { try { localStorage.setItem(CART_KEY, JSON.stringify(cart)); } catch {} };
 
   const railSelect = document.getElementById('rail-select');
@@ -191,7 +275,8 @@ export function buildStandaloneStorefrontHtml({
       return;
     }
     grid.innerHTML = list.map((p) => {
-      const thumb = p.image ? '<img src="' + esc(p.image) + '" alt="' + esc(p.title) + '" />' : '<span>' + esc(p.category) + '</span>';
+      const cleanImg = safeImg(p.image);
+      const thumb = cleanImg ? '<img src="' + esc(cleanImg) + '" alt="' + esc(p.title) + '" />' : '<span>' + esc(p.category) + '</span>';
       const opts = p.variants.map(v => '<option value="' + esc(v) + '">' + esc(v) + '</option>').join('');
       return '<article class="card">'
         + '<div class="thumb">' + thumb + '</div>'
@@ -209,20 +294,25 @@ export function buildStandaloneStorefrontHtml({
     const count = cart.reduce((n, i) => n + i.quantity, 0);
     document.getElementById('cart-count').textContent = String(count);
     const box = document.getElementById('cart-items');
+    const shipEl = document.getElementById('cart-shipping');
     if (!cart.length) {
       box.innerHTML = '<div style="color:var(--muted);font-size:13px;">Your cart is empty.</div>';
+      if (shipEl) shipEl.textContent = '$0.00';
       document.getElementById('cart-total').textContent = '$0.00';
       return;
     }
-    let total = 0;
+    let subtotal = 0;
+    let shipping = 0;
     box.innerHTML = cart.map((item, idx) => {
-      total += item.retailCents * item.quantity;
+      subtotal += item.retailCents * item.quantity;
+      shipping += (Number(item.shippingCents) || 0) * item.quantity;
       return '<div class="cart-item"><div><strong>' + esc(item.title) + '</strong><div style="font-size:11px;color:var(--muted);">'
         + esc(item.variant) + ' &times; ' + item.quantity + '</div></div>'
         + '<div style="display:flex;align-items:center;gap:6px;"><span>' + fmt(item.retailCents * item.quantity) + '</span>'
         + '<button type="button" class="btn" data-rm="' + idx + '" style="padding:4px 8px;">&times;</button></div></div>';
     }).join('');
-    document.getElementById('cart-total').textContent = fmt(total);
+    if (shipEl) shipEl.textContent = fmt(shipping);
+    document.getElementById('cart-total').textContent = fmt(subtotal + shipping);
   }
 
   document.getElementById('product-grid').addEventListener('click', (e) => {
@@ -231,11 +321,11 @@ export function buildStandaloneStorefrontHtml({
     const id = btn.getAttribute('data-add');
     const prod = BOOT.products.find(p => p.id === id);
     if (!prod) return;
-    const varSel = document.querySelector('[data-var="' + id.replace(/"/g, '') + '"]');
+    const varSel = btn.closest('.card')?.querySelector('[data-var]');
     const variant = varSel ? varSel.value : 'Standard';
     const existing = cart.find(i => i.id === id && i.variant === variant);
-    if (existing) existing.quantity += 1;
-    else cart.push({ id: prod.id, sku: prod.sku, title: prod.title, variant, retailCents: prod.retailCents, quantity: 1 });
+    if (existing) existing.quantity = Math.min(99, existing.quantity + 1);
+    else cart.push({ id: prod.id, sku: prod.sku, title: prod.title, variant, retailCents: prod.retailCents, shippingCents: Number(prod.shippingCents) || 0, quantity: 1 });
     saveCart();
     renderCart();
   });
@@ -283,11 +373,17 @@ export function buildStandaloneStorefrontHtml({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rail, shipping, items: cart }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data = {};
+      try { data = JSON.parse(rawText); } catch {}
       if (!res.ok || !data.checkoutUrl) {
         throw new Error(data.error || 'Checkout backend returned HTTP ' + res.status);
       }
-      window.location.href = data.checkoutUrl;
+      const nextUrl = String(data.checkoutUrl);
+      if (!isSafeRedirect(nextUrl)) {
+        throw new Error('Blocked unsafe checkout redirect URL.');
+      }
+      window.location.href = nextUrl;
     } catch (err) {
       statusEl.innerHTML = '<div class="notice err">' + esc(err.message || 'Checkout failed.') + '</div>';
     }
@@ -631,7 +727,7 @@ const SERVER_LINES = [
   '      const raw = await readRawBody(req);',
   "      if (!verifyStripeSig(raw, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET)) return json(res, 401, { error: 'Bad signature.' });",
   '      const evt = JSON.parse(raw);',
-  "      if (evt.type === 'checkout.session.completed') {",
+  "      if ((evt.type === 'checkout.session.completed' && evt.data?.object?.payment_status === 'paid') || evt.type === 'checkout.session.async_payment_succeeded') {",
   '        const ses = evt.data?.object || {};',
   '        const ord = STATE.orders.find((o) => o.id === ses.client_reference_id || o.externalPaymentId === ses.id);',
   "        finalizePaidOrder(ord, ses.metadata?.riskLevel || 'normal');",
@@ -644,7 +740,7 @@ const SERVER_LINES = [
   "      const notifyUrl = process.env.SQUARE_WEBHOOK_URL || (origin + '/api/webhooks/square');",
   "      if (!verifySquareSig(notifyUrl, raw, req.headers['x-square-hmacsha256-signature'], process.env.SQUARE_WEBHOOK_SIGNATURE_KEY)) return json(res, 401, { error: 'Bad signature.' });",
   '      const evt = JSON.parse(raw);',
-  "      if (evt.type === 'payment.updated' && evt.data?.object?.payment?.status === 'COMPLETED') {",
+  "      if ((evt.type === 'payment.updated' || evt.type === 'payment.created') && evt.data?.object?.payment?.status === 'COMPLETED') {",
   '        const ord = STATE.orders.find((o) => o.id === evt.data.object.payment.reference_id);',
   "        finalizePaidOrder(ord, 'normal');",
   '      }',
@@ -652,6 +748,9 @@ const SERVER_LINES = [
   '    }',
   '',
   "    if (req.method === 'POST' && pathname === '/api/webhooks/paypal') {",
+  "      const expectedToken = String(process.env.PAYPAL_WEBHOOK_TOKEN || '').trim();",
+  "      const providedToken = String(req.headers['x-novaura-paypal-token'] || '');",
+  "      if (!expectedToken || !timingSafeStrEqual(expectedToken, providedToken)) return json(res, 401, { error: 'Unauthorized PayPal webhook token.' });",
   '      const evt = JSON.parse((await readRawBody(req)) || "{}");',
   "      if (evt.event_type === 'PAYMENT.CAPTURE.COMPLETED') {",
   '        const refId = evt.resource?.custom_id || evt.resource?.invoice_id;',
@@ -737,6 +836,7 @@ export function buildDeployableCommerceServerBundle({
     '# PayPal Commerce Platform (PayPal + Venmo)',
     'PAYPAL_CLIENT_ID=',
     'PAYPAL_CLIENT_SECRET=',
+    'PAYPAL_WEBHOOK_TOKEN=',
     '',
     '# Suppliers (CJdropshipping / Printful / Printify)',
     'CJ_ACCESS_TOKEN=',
